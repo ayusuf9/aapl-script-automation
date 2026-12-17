@@ -1,0 +1,8 @@
+# Secrets: the Telegram bot token and chat ID
+.env
+
+# Runtime data
+state.json
+state.json.tmp
+*.log
+__pycache__/

@@ -1,0 +1,453 @@
+#!/usr/bin/env python3
+"""Send a Telegram message when a new role appears in an Apple careers search.
+
+Each run fetches every page of the search, compares the roles listed with the
+ones recorded in the state file, and sends one Telegram message for any role it
+has not seen before. The first run only records what is already listed.
+
+Run it on a schedule (cron, launchd or a cloud scheduler). It uses only the
+standard library and works on Python 3.9 or newer.
+
+Settings are read from environment variables, or from a .env file beside this
+script (real environment variables win):
+
+  TELEGRAM_BOT_TOKEN   required  the bot's token from BotFather
+  TELEGRAM_CHAT_ID     required  the chat the bot should message
+  SEARCH_URL           optional  the careers search to watch
+  STATE_FILE           optional  where seen roles are kept
+                                 (default: state.json beside this script)
+  HEARTBEAT_DAYS       optional  quiet days before a silent "still watching"
+                                 note; 0 turns it off (default 7)
+  FAILURE_ALERT_AFTER  optional  failed runs in a row before a warning is sent
+                                 (default 3)
+
+Usage:
+  python3 check_apple_jobs.py             check now
+  python3 check_apple_jobs.py --dry-run   check, but send nothing and save nothing
+"""
+
+from __future__ import annotations
+
+import argparse
+import gzip
+import html
+import json
+import logging
+import os
+import re
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+DEFAULT_SEARCH_URL = (
+    "https://jobs.apple.com/en-us/search"
+    "?search=%22Data+Scientist%22&sort=newest&location=united-states-USA"
+)
+PAGE_SIZE = 20  # rows Apple returns per results page
+MAX_PAGES = 10  # a search that grows past this is treated as broken, not walked
+PAUSE_BETWEEN_PAGES = 1.5  # seconds, to stay gentle on Apple's site
+HTTP_TIMEOUT = 30  # seconds
+HTTP_ATTEMPTS = 3
+RETRY_PAUSE = 5  # seconds, multiplied by the attempt number
+USER_AGENT = "apple-jobs-alert/1.0 (personal job-alert script)"
+TELEGRAM_API = "https://api.telegram.org"
+TELEGRAM_MESSAGE_LIMIT = 3500  # Telegram allows 4096 characters; leave headroom
+FAILURE_REMINDER = timedelta(hours=24)  # repeat the "not working" warning this often
+
+# Apple's results page embeds its data as a JSON string handed to JSON.parse.
+RESULTS_MARKER = re.compile(r"__staticRouterHydrationData\s*=\s*JSON\.parse\(\s*")
+
+log = logging.getLogger("apple-jobs")
+
+
+class CheckError(Exception):
+    """The search results could not be read. The message is shown to the user."""
+
+
+class NotifyError(Exception):
+    """A Telegram message could not be delivered."""
+
+
+@dataclass
+class Config:
+    token: str
+    chat_id: str
+    search_url: str
+    state_file: Path
+    heartbeat_days: int
+    failure_alert_after: int
+
+    @classmethod
+    def from_env(cls) -> Config:
+        missing = [name for name in ("TELEGRAM_BOT_TOKEN", "TELEGRAM_CHAT_ID") if not os.environ.get(name)]
+        if missing:
+            raise SystemExit("Missing setting(s): " + ", ".join(missing))
+        default_state = Path(__file__).resolve().with_name("state.json")
+        try:
+            return cls(
+                token=os.environ["TELEGRAM_BOT_TOKEN"],
+                chat_id=os.environ["TELEGRAM_CHAT_ID"],
+                search_url=os.environ.get("SEARCH_URL") or DEFAULT_SEARCH_URL,
+                state_file=Path(os.environ.get("STATE_FILE") or default_state),
+                heartbeat_days=int(os.environ.get("HEARTBEAT_DAYS") or 7),
+                failure_alert_after=int(os.environ.get("FAILURE_ALERT_AFTER") or 3),
+            )
+        except ValueError as error:
+            raise SystemExit(f"HEARTBEAT_DAYS and FAILURE_ALERT_AFTER must be whole numbers ({error})")
+
+
+def load_env_file(path: Path) -> None:
+    """Copy KEY=VALUE lines from a .env file into the environment, without overriding it."""
+    if not path.is_file():
+        return
+    for line in path.read_text(encoding="utf-8").splitlines():
+        line = line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        os.environ.setdefault(key.strip(), value.strip().strip("'\""))
+
+
+# --- Reading Apple's search results -------------------------------------------------
+
+
+def page_url(search_url: str, page: int) -> str:
+    """Return the search URL for one results page, leaving the rest of the query as written."""
+    parts = urllib.parse.urlsplit(search_url)
+    query = [item for item in parts.query.split("&") if item and not item.startswith("page=")]
+    if page > 1:
+        query.append(f"page={page}")
+    return urllib.parse.urlunsplit(parts._replace(query="&".join(query)))
+
+
+def http_get(url: str) -> str:
+    request = urllib.request.Request(
+        url, headers={"User-Agent": USER_AGENT, "Accept": "text/html", "Accept-Encoding": "gzip"}
+    )
+    wanted = urllib.parse.urlsplit(url)
+    problem = "unknown error"
+    for attempt in range(1, HTTP_ATTEMPTS + 1):
+        try:
+            with urllib.request.urlopen(request, timeout=HTTP_TIMEOUT) as response:
+                body = response.read()
+                if response.headers.get("Content-Encoding") == "gzip":
+                    body = gzip.decompress(body)
+                landed = urllib.parse.urlsplit(response.geturl())
+        except urllib.error.HTTPError as error:
+            problem = f"HTTP {error.code}"
+            if error.code < 500 and error.code != 429:
+                break  # a client error will not fix itself on a retry
+        except Exception as error:  # network trouble, timeouts, truncated or corrupt responses
+            problem = f"{type(error).__name__}: {error}"
+        else:
+            arrived = (landed.netloc + landed.path).rstrip("/").lower()
+            if arrived != (wanted.netloc + wanted.path).rstrip("/").lower():
+                raise CheckError(f"the search URL now redirects to {landed.netloc}{landed.path}")
+            return body.decode("utf-8", errors="replace")
+        if attempt < HTTP_ATTEMPTS:
+            time.sleep(RETRY_PAUSE * attempt)
+    raise CheckError(f"could not load the results page ({problem})")
+
+
+def parse_results(page: str) -> tuple[list, int]:
+    """Return (rows, total result count) from the HTML of one results page."""
+    marker = RESULTS_MARKER.search(page)
+    if not marker:
+        raise CheckError(
+            "the results page no longer contains the data this script reads "
+            "(Apple may have changed its site)"
+        )
+    try:
+        embedded, _ = json.JSONDecoder().raw_decode(page, marker.end())
+        search = json.loads(embedded)["loaderData"]["search"]
+        rows, total = search["searchResults"], int(search["totalRecords"])
+    except (ValueError, KeyError, TypeError) as error:
+        raise CheckError(f"the results data has an unexpected shape ({type(error).__name__}: {error})") from error
+    if not isinstance(rows, list):
+        raise CheckError("the results data has an unexpected shape (the results are not a list)")
+    return rows, total
+
+
+def add_row(roles: dict[str, dict], row: dict, site: str) -> None:
+    """Merge one results row into roles. Apple lists a role once per city."""
+    try:
+        position_id = str(row["positionId"]).strip()
+        title = str(row["postingTitle"]).strip()
+        if not position_id or not title:
+            raise KeyError("empty ID or title")
+        role = roles.get(position_id)
+        if role is None:
+            slug = urllib.parse.quote(str(row.get("transformedPostingTitle") or ""))
+            role = roles[position_id] = {
+                "id": position_id,
+                "title": title,
+                "team": str((row.get("team") or {}).get("teamName") or ""),
+                "posted": str(row.get("postingDate") or ""),
+                "locations": [],
+                "url": f"{site}/details/{position_id}/{slug}".rstrip("/"),
+            }
+        for location in row.get("locations") or []:
+            name = str(location.get("name") or "").strip()
+            if name and name not in role["locations"]:
+                role["locations"].append(name)
+    except (KeyError, TypeError, AttributeError) as error:
+        raise CheckError(
+            f"a result is not in the expected format ({type(error).__name__}: {error}); "
+            "Apple may have changed its data"
+        ) from error
+
+
+def fetch_roles(search_url: str) -> dict[str, dict]:
+    """Fetch every page of the search and return its roles keyed by position ID, newest first."""
+    parts = urllib.parse.urlsplit(search_url)
+    locale = parts.path.strip("/").split("/")[0]
+    site = f"{parts.scheme}://{parts.netloc}/{locale}"
+    roles: dict[str, dict] = {}
+    page = 1
+    while True:
+        rows, total = parse_results(http_get(page_url(search_url, page)))
+        if total > MAX_PAGES * PAGE_SIZE:
+            raise CheckError(
+                f"the search now returns {total} results, far more than expected, "
+                "so it may no longer be matching the exact phrase"
+            )
+        for row in rows:
+            add_row(roles, row, site)
+        if not rows or page * PAGE_SIZE >= total:
+            return roles
+        page += 1
+        time.sleep(PAUSE_BETWEEN_PAGES)
+
+
+# --- Telegram ------------------------------------------------------------------------
+
+
+def esc(text: object) -> str:
+    return html.escape(str(text), quote=True)
+
+
+def send_telegram(config: Config, text: str, silent: bool = False) -> None:
+    """Send one HTML-formatted message. Raises NotifyError if Telegram does not accept it."""
+    url = f"{TELEGRAM_API}/bot{config.token}/sendMessage"
+    data = urllib.parse.urlencode(
+        {
+            "chat_id": config.chat_id,
+            "text": text,
+            "parse_mode": "HTML",
+            "link_preview_options": json.dumps({"is_disabled": True}),
+            "disable_notification": json.dumps(silent),
+        }
+    ).encode()
+    problem = "unknown error"
+    for attempt in range(1, HTTP_ATTEMPTS + 1):
+        try:
+            request = urllib.request.Request(url, data=data)
+            with urllib.request.urlopen(request, timeout=HTTP_TIMEOUT) as response:
+                reply = json.load(response)
+            if reply.get("ok"):
+                return
+            problem = str(reply.get("description"))
+        except urllib.error.HTTPError as error:
+            try:
+                detail = json.load(error).get("description", "")
+            except Exception:
+                detail = ""
+            problem = f"HTTP {error.code} {detail}".strip()
+            if error.code < 500 and error.code != 429:
+                break  # a rejected message will not be accepted on a retry
+        except Exception as error:
+            problem = f"{type(error).__name__}: {error}"
+        if attempt < HTTP_ATTEMPTS:
+            time.sleep(RETRY_PAUSE * attempt)
+    raise NotifyError(problem.replace(config.token, "<token>"))
+
+
+def role_block(role: dict) -> str:
+    lines = [f'<a href="{esc(role["url"])}">{esc(role["title"])}</a>']
+    detail = " · ".join(part for part in (role["team"], ", ".join(role["locations"])) if part)
+    if detail:
+        lines.append(esc(detail))
+    if role["posted"]:
+        lines.append(f"Posted {esc(role['posted'])}")
+    return "\n".join(lines)
+
+
+def pack(blocks: list[str], limit: int = TELEGRAM_MESSAGE_LIMIT) -> list[str]:
+    """Join blocks with blank lines into as few messages as fit Telegram's size limit."""
+    messages, current = [], ""
+    for block in blocks:
+        if current and len(current) + 2 + len(block) > limit:
+            messages.append(current)
+            current = block
+        else:
+            current = f"{current}\n\n{block}" if current else block
+    if current:
+        messages.append(current)
+    return messages
+
+
+def alert_messages(new_roles: list[dict]) -> list[str]:
+    count = len(new_roles)
+    header = "<b>New Apple role</b>" if count == 1 else f"<b>{count} new Apple roles</b>"
+    return pack([header] + [role_block(role) for role in new_roles])
+
+
+def start_message(config: Config, role_count: int, search_changed: bool) -> str:
+    link = f'<a href="{esc(config.search_url)}">{"the new search" if search_changed else "your search"}</a>'
+    headline = "Now watching a different Apple search." if search_changed else "Apple job alerts are on."
+    return (
+        f"<b>{headline}</b>\n"
+        f"{role_count} roles are listed for {link} right now. "
+        "You'll get a message here when a new one appears."
+    )
+
+
+# --- State ---------------------------------------------------------------------------
+
+
+def load_state(path: Path) -> dict:
+    if not path.exists():
+        return {}
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def save_state(path: Path, state: dict) -> None:
+    temporary = path.with_name(path.name + ".tmp")
+    temporary.write_text(json.dumps(state, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    os.replace(temporary, path)  # atomic, so a crash cannot leave a half-written file
+
+
+def heartbeat_due(config: Config, state: dict, now: datetime) -> bool:
+    last = state.get("last_message_at") or state.get("started_at")
+    if config.heartbeat_days <= 0 or not last:
+        return False
+    return now - datetime.fromisoformat(last) >= timedelta(days=config.heartbeat_days)
+
+
+# --- One run -------------------------------------------------------------------------
+
+
+def record_success(config: Config, state: dict, roles: dict[str, dict], now: datetime, dry_run: bool) -> int:
+    seen = state.get("seen") or {}
+    first_run = not state.get("started_at")
+    search_changed = not first_run and state.get("search_url") != config.search_url
+    new_roles = [role for position_id, role in roles.items() if position_id not in seen]
+
+    outbox: list[tuple[str, bool]] = []  # (text, send silently)
+    if first_run or search_changed:
+        # Record what is already listed instead of announcing every role at once.
+        outbox.append((start_message(config, len(roles), search_changed), False))
+        log.info("%d roles listed; recording them as the starting point", len(roles))
+    else:
+        log.info("%d roles listed, %d new", len(roles), len(new_roles))
+        if state.get("failure_warned_at"):
+            outbox.append(
+                ("<b>Apple job alerts are working again.</b>\nThe search results can be read once more.", False)
+            )
+        if new_roles:
+            outbox += [(text, False) for text in alert_messages(new_roles)]
+        elif not outbox and heartbeat_due(config, state, now):
+            text = f"Still watching your Apple search. {len(roles)} roles are listed and none are new."
+            outbox.append((text, True))
+
+    for text, silent in outbox:
+        if dry_run:
+            log.info("Would send%s:\n%s", " silently" if silent else "", text)
+        else:
+            send_telegram(config, text, silent)
+    if dry_run:
+        return 0
+
+    # Roles are marked as seen only after their message was delivered, so a failed
+    # send is retried on the next run instead of being lost.
+    stamp = now.isoformat(timespec="seconds")
+    for role in new_roles:
+        seen[role["id"]] = {"title": role["title"], "first_seen": stamp}
+    state.update(
+        seen=seen,
+        search_url=config.search_url,
+        last_success=stamp,
+        last_count=len(roles),
+        consecutive_failures=0,
+        last_error=None,
+        failure_warned_at=None,
+    )
+    state.setdefault("started_at", stamp)
+    if outbox:
+        state["last_message_at"] = stamp
+    save_state(config.state_file, state)
+    return 0
+
+
+def record_failure(config: Config, state: dict, problem: str, now: datetime, dry_run: bool) -> int:
+    failures = int(state.get("consecutive_failures") or 0) + 1
+    log.error("Check failed (%d in a row): %s", failures, problem)
+    stamp = now.isoformat(timespec="seconds")
+    state.update(consecutive_failures=failures, last_error=problem, last_failure=stamp)
+
+    warned_at = state.get("failure_warned_at")
+    reminder_due = not warned_at or now - datetime.fromisoformat(warned_at) >= FAILURE_REMINDER
+    if failures >= config.failure_alert_after and reminder_due:
+        text = (
+            "<b>Apple job alerts are not working.</b>\n"
+            f"The last {failures} checks could not read the search results, so new roles would be missed.\n"
+            f"Latest problem: {esc(problem)}"
+        )
+        if dry_run:
+            log.info("Would send:\n%s", text)
+        else:
+            try:
+                send_telegram(config, text)
+                state["failure_warned_at"] = stamp
+            except NotifyError as error:
+                log.error("Could not send the warning either (%s)", error)
+    if not dry_run:
+        save_state(config.state_file, state)
+    return 1
+
+
+def run(config: Config, dry_run: bool = False) -> int:
+    try:
+        state = load_state(config.state_file)
+    except (OSError, ValueError) as error:
+        # Starting over silently would hide new roles, so stop instead.
+        log.error("Cannot read the state file %s (%s). Fix or remove it, then run again.", config.state_file, error)
+        return 2
+    now = datetime.now(timezone.utc)
+
+    try:
+        roles = fetch_roles(config.search_url)
+        if not roles:
+            # A broken filter also returns nothing, and this search has always had
+            # results, so an empty page means something is wrong, not "no roles".
+            raise CheckError("the search returned no results at all")
+    except CheckError as error:
+        return record_failure(config, state, str(error), now, dry_run)
+
+    try:
+        return record_success(config, state, roles, now, dry_run)
+    except NotifyError as error:
+        log.error("Could not send the Telegram message (%s). Nothing was saved, so the next run will retry.", error)
+        return 1
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        description="Send a Telegram message when a new role appears in an Apple careers search."
+    )
+    parser.add_argument("--dry-run", action="store_true", help="check, but send nothing and save nothing")
+    args = parser.parse_args(argv)
+    logging.basicConfig(
+        level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s", datefmt="%Y-%m-%d %H:%M:%S"
+    )
+    load_env_file(Path(__file__).resolve().with_name(".env"))
+    return run(Config.from_env(), dry_run=args.dry_run)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
