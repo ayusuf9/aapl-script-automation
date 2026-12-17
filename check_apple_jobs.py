@@ -6,7 +6,9 @@ ones recorded in the state file, and sends one Telegram message for any role it
 has not seen before. The first run only records what is already listed.
 
 Run it on a schedule (cron, launchd or a cloud scheduler). It uses only the
-standard library and works on Python 3.9 or newer.
+standard library and works on Python 3.9 or newer. On AWS Lambda the entry
+point is lambda_handler and the seen roles are kept in a DynamoDB table,
+because Lambda has no permanent disk (see aws/).
 
 Settings are read from environment variables, or from a .env file beside this
 script (real environment variables win):
@@ -16,6 +18,8 @@ script (real environment variables win):
   SEARCH_URL           optional  the careers search to watch
   STATE_FILE           optional  where seen roles are kept
                                  (default: state.json beside this script)
+  STATE_TABLE          optional  DynamoDB table to keep seen roles in instead
+                                 of STATE_FILE (used on AWS Lambda)
   HEARTBEAT_DAYS       optional  quiet days before a silent "still watching"
                                  note; 0 turns it off (default 7)
   FAILURE_ALERT_AFTER  optional  failed runs in a row before a warning is sent
@@ -79,6 +83,7 @@ class Config:
     chat_id: str
     search_url: str
     state_file: Path
+    state_table: str  # DynamoDB table name; empty means "use state_file"
     heartbeat_days: int
     failure_alert_after: int
 
@@ -94,6 +99,7 @@ class Config:
                 chat_id=os.environ["TELEGRAM_CHAT_ID"],
                 search_url=os.environ.get("SEARCH_URL") or DEFAULT_SEARCH_URL,
                 state_file=Path(os.environ.get("STATE_FILE") or default_state),
+                state_table=os.environ.get("STATE_TABLE") or "",
                 heartbeat_days=int(os.environ.get("HEARTBEAT_DAYS") or 7),
                 failure_alert_after=int(os.environ.get("FAILURE_ALERT_AFTER") or 3),
             )
@@ -310,13 +316,31 @@ def start_message(config: Config, role_count: int, search_changed: bool) -> str:
 # --- State ---------------------------------------------------------------------------
 
 
-def load_state(path: Path) -> dict:
-    if not path.exists():
+STATE_ITEM_KEY = {"id": {"S": "state"}}  # the single DynamoDB item that holds the state
+
+
+def dynamodb():
+    import boto3  # part of the AWS Lambda runtime; not needed for runs that use a state file
+
+    return boto3.client("dynamodb")
+
+
+def load_state(config: Config) -> dict:
+    if config.state_table:
+        reply = dynamodb().get_item(TableName=config.state_table, Key=STATE_ITEM_KEY, ConsistentRead=True)
+        item = reply.get("Item")
+        return json.loads(item["data"]["S"]) if item else {}
+    if not config.state_file.exists():
         return {}
-    return json.loads(path.read_text(encoding="utf-8"))
+    return json.loads(config.state_file.read_text(encoding="utf-8"))
 
 
-def save_state(path: Path, state: dict) -> None:
+def save_state(config: Config, state: dict) -> None:
+    if config.state_table:
+        item = dict(STATE_ITEM_KEY, data={"S": json.dumps(state, ensure_ascii=False)})
+        dynamodb().put_item(TableName=config.state_table, Item=item)
+        return
+    path = config.state_file
     temporary = path.with_name(path.name + ".tmp")
     temporary.write_text(json.dumps(state, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
     os.replace(temporary, path)  # atomic, so a crash cannot leave a half-written file
@@ -380,7 +404,7 @@ def record_success(config: Config, state: dict, roles: dict[str, dict], now: dat
     state.setdefault("started_at", stamp)
     if outbox:
         state["last_message_at"] = stamp
-    save_state(config.state_file, state)
+    save_state(config, state)
     return 0
 
 
@@ -407,16 +431,17 @@ def record_failure(config: Config, state: dict, problem: str, now: datetime, dry
             except NotifyError as error:
                 log.error("Could not send the warning either (%s)", error)
     if not dry_run:
-        save_state(config.state_file, state)
+        save_state(config, state)
     return 1
 
 
 def run(config: Config, dry_run: bool = False) -> int:
     try:
-        state = load_state(config.state_file)
-    except (OSError, ValueError) as error:
+        state = load_state(config)
+    except Exception as error:  # unreadable or corrupt file, or an unreachable table
         # Starting over silently would hide new roles, so stop instead.
-        log.error("Cannot read the state file %s (%s). Fix or remove it, then run again.", config.state_file, error)
+        where = f"table {config.state_table}" if config.state_table else f"file {config.state_file}"
+        log.error("Cannot read the saved state in %s (%s). Fix or remove it, then run again.", where, error)
         return 2
     now = datetime.now(timezone.utc)
 
@@ -447,6 +472,21 @@ def main(argv: list[str] | None = None) -> int:
     )
     load_env_file(Path(__file__).resolve().with_name(".env"))
     return run(Config.from_env(), dry_run=args.dry_run)
+
+
+def lambda_handler(event, context):
+    """Entry point on AWS Lambda.
+
+    The schedule sends an empty event. {"dry_run": true} checks without sending or
+    saving, and {"test_message": true} only sends a test message.
+    """
+    logging.getLogger().setLevel(logging.INFO)  # Lambda installs its own log handler
+    event = event if isinstance(event, dict) else {}
+    config = Config.from_env()
+    if event.get("test_message"):
+        send_telegram(config, "Test message from the AWS copy of your Apple job alert. It can reach Telegram.")
+        return {"sent": True}
+    return {"exit_code": run(config, dry_run=bool(event.get("dry_run")))}
 
 
 if __name__ == "__main__":

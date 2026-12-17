@@ -1,0 +1,140 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >-
+  Apple job alert. A Lambda function checks an Apple careers search on a schedule
+  and sends new roles to Telegram. The roles already seen are kept in a DynamoDB table.
+
+Parameters:
+  TelegramBotToken:
+    Type: String
+    NoEcho: true
+    Description: The bot's token from BotFather.
+  TelegramChatId:
+    Type: String
+    NoEcho: true
+    Description: The chat the bot should message.
+
+Resources:
+  # One item holds the whole state. 5 read and 5 write units sit inside
+  # DynamoDB's always-free allowance of 25 each.
+  StateTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: apple-jobs-alert-state
+      BillingMode: PROVISIONED
+      ProvisionedThroughput:
+        ReadCapacityUnits: 5
+        WriteCapacityUnits: 5
+      AttributeDefinitions:
+        - AttributeName: id
+          AttributeType: S
+      KeySchema:
+        - AttributeName: id
+          KeyType: HASH
+
+  FunctionLogs:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: /aws/lambda/apple-jobs-alert
+      RetentionInDays: 30
+
+  FunctionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: write-logs-and-keep-state
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action:
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                Resource: !GetAtt FunctionLogs.Arn
+              - Effect: Allow
+                Action:
+                  - dynamodb:GetItem
+                  - dynamodb:PutItem
+                Resource: !GetAtt StateTable.Arn
+
+  Function:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: apple-jobs-alert
+      Description: Checks an Apple careers search and sends new roles to Telegram.
+      Runtime: python3.13
+      Handler: check_apple_jobs.lambda_handler
+      Code: ../build/lambda # filled in by "aws cloudformation package" (see deploy.sh)
+      Role: !GetAtt FunctionRole.Arn
+      Timeout: 300
+      MemorySize: 256
+      LoggingConfig:
+        LogGroup: !Ref FunctionLogs
+      Environment:
+        Variables:
+          TELEGRAM_BOT_TOKEN: !Ref TelegramBotToken
+          TELEGRAM_CHAT_ID: !Ref TelegramChatId
+          STATE_TABLE: !Ref StateTable
+          # With two checks a day, warn after the second failed check in a row
+          # rather than the third, which would be a full day later.
+          FAILURE_ALERT_AFTER: "2"
+
+  # A failed run is simply picked up by the next scheduled one, so nothing retries.
+  # The script already retries each page a few times within a run.
+  NoRetries:
+    Type: AWS::Lambda::EventInvokeConfig
+    Properties:
+      FunctionName: !Ref Function
+      Qualifier: $LATEST
+      MaximumRetryAttempts: 0
+
+  ScheduleRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: scheduler.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: run-the-check
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: lambda:InvokeFunction
+                Resource: !GetAtt Function.Arn
+
+  # When the check runs. To change it, edit the two lines marked below and run
+  # aws/deploy.sh. The cron fields are: minute, hour(s), day of month, month,
+  # day of week, year.
+  CheckSchedule:
+    Type: AWS::Scheduler::Schedule
+    Properties:
+      Name: apple-jobs-alert-schedule
+      Description: Runs the Apple job alert check twice a day.
+      ScheduleExpression: cron(0 8,19 * * ? *) # <- 8:00 am and 7:00 pm every day
+      ScheduleExpressionTimezone: America/Los_Angeles # <- in this time zone
+      FlexibleTimeWindow:
+        Mode: "OFF"
+      State: ENABLED
+      Target:
+        Arn: !GetAtt Function.Arn
+        RoleArn: !GetAtt ScheduleRole.Arn
+        Input: "{}"
+        RetryPolicy:
+          MaximumRetryAttempts: 0
+
+Outputs:
+  FunctionName:
+    Value: !Ref Function
+  StateTableName:
+    Value: !Ref StateTable

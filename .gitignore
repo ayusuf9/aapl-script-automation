@@ -6,3 +6,6 @@ state.json
 state.json.tmp
 *.log
 __pycache__/
+
+# Files generated while deploying to AWS
+build/
