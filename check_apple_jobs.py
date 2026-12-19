@@ -50,7 +50,7 @@ from pathlib import Path
 
 DEFAULT_SEARCH_URL = (
     "https://jobs.apple.com/en-us/search"
-    "?search=%22Data+Scientist%22&sort=newest&location=united-states-USA"
+    "?search=%22Data+Scientist%22&sort=newest&location=united-states-USA+london-LND"
 )
 PAGE_SIZE = 20  # rows Apple returns per results page
 MAX_PAGES = 10  # a search that grows past this is treated as broken, not walked

@@ -1,6 +1,6 @@
 # Apple job alert
 
-Get a Telegram message when a new role appears in an Apple careers search. Out of the box it watches US "Data Scientist" roles, and you can point it at any other search.
+Get a Telegram message when a new role appears in an Apple careers search. Out of the box it watches "Data Scientist" roles in the US and London, and you can point it at any other search.
 
 It is one Python file with nothing to install. Run it from your own computer with cron, or on AWS so it works while your computer is off.
 
