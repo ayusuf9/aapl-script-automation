@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """Send a Telegram message when a new role appears in an Apple careers search.
 
-Each run fetches every page of the search, compares the roles listed with the
-ones recorded in the state file, and sends one Telegram message for any role it
-has not seen before. The first run only records what is already listed.
+Each run reads the searches listed in DEFAULT_SEARCHES below, compares the roles
+they list with the ones recorded in the state file, and sends one Telegram message
+for any role it has not seen before. The first run only records what is already
+listed, and so does the first run after a search is added.
 
 Run it on a schedule (cron, launchd or a cloud scheduler). It uses only the
 standard library and works on Python 3.9 or newer. On AWS Lambda the entry
@@ -15,7 +16,8 @@ script (real environment variables win):
 
   TELEGRAM_BOT_TOKEN   required  the bot's token from BotFather
   TELEGRAM_CHAT_ID     required  the chat the bot should message
-  SEARCH_URL           optional  the careers search to watch
+  SEARCH_URL           optional  one careers search to watch instead of the
+                                 searches in DEFAULT_SEARCHES
   STATE_FILE           optional  where seen roles are kept
                                  (default: state.json beside this script)
   STATE_TABLE          optional  DynamoDB table to keep seen roles in instead
@@ -45,15 +47,49 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from dataclasses import dataclass
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
-DEFAULT_SEARCH_URL = (
-    "https://jobs.apple.com/en-us/search"
-    "?search=%22Data+Scientist%22&sort=newest&location=united-states-USA+london-LND"
-)
+
+
+@dataclass(frozen=True)
+class Search:
+    """One careers search to watch."""
+
+    url: str  # the address of the search, copied from the browser
+    title: str = ""  # keep only roles with this text in their title (any case); empty keeps them all
+    # For a search too big to read in full: read only the roles posted in the last
+    # RECENT_DAYS days before the previous check. The address must sort by newest.
+    recent_only: bool = False
+
+    @property
+    def key(self) -> str:
+        """Identifies this search in the saved state."""
+        if not self.title and not self.recent_only:
+            return self.url
+        return f"{self.url} | title={self.title.lower()} | recent_only={self.recent_only}"
+
+    @property
+    def label(self) -> str:
+        query = urllib.parse.parse_qs(urllib.parse.urlsplit(self.url).query).get("search", [""])[0]
+        name = query.strip().strip('"') or "all roles"
+        return f"{name} (in the title)" if self.title else name
+
+
+_SEARCH = "https://jobs.apple.com/en-us/search?search={}&sort=newest&location=united-states-USA+london-LND"
+DEFAULT_SEARCHES = [
+    # "Data Scientist" anywhere in the listing.
+    Search(_SEARCH.format("%22Data+Scientist%22")),
+    Search(_SEARCH.format("%22Research+Scientist%22"), title="research scientist"),
+    # Apple matches the phrase in descriptions too, which gives about 900 results,
+    # so this one is filtered by title and only its newest pages are read.
+    Search(_SEARCH.format("%22Machine+Learning%22"), title="machine learning", recent_only=True),
+]
 PAGE_SIZE = 20  # rows Apple returns per results page
 MAX_PAGES = 10  # a search that grows past this is treated as broken, not walked
+RECENT_DAYS = 14  # how far back a recent_only search reads
+MAX_RECENT_PAGES = 25  # the most pages a recent_only search reads in one check
+POSTED_FORMAT = "%b %d, %Y"  # how Apple writes a posting date, e.g. "Dec 19, 2026"
 PAUSE_BETWEEN_PAGES = 1.5  # seconds, to stay gentle on Apple's site
 HTTP_TIMEOUT = 30  # seconds
 HTTP_ATTEMPTS = 3
@@ -81,7 +117,7 @@ class NotifyError(Exception):
 class Config:
     token: str
     chat_id: str
-    search_url: str
+    searches: list[Search]
     state_file: Path
     state_table: str  # DynamoDB table name; empty means "use state_file"
     heartbeat_days: int
@@ -93,11 +129,16 @@ class Config:
         if missing:
             raise SystemExit("Missing setting(s): " + ", ".join(missing))
         default_state = Path(__file__).resolve().with_name("state.json")
+        url = os.environ.get("SEARCH_URL")
+        searches = [Search(url)] if url else list(DEFAULT_SEARCHES)
+        for search in searches:
+            if search.recent_only and "sort=newest" not in search.url:
+                raise SystemExit(f"A recent_only search must have sort=newest in its address: {search.url}")
         try:
             return cls(
                 token=os.environ["TELEGRAM_BOT_TOKEN"],
                 chat_id=os.environ["TELEGRAM_CHAT_ID"],
-                search_url=os.environ.get("SEARCH_URL") or DEFAULT_SEARCH_URL,
+                searches=searches,
                 state_file=Path(os.environ.get("STATE_FILE") or default_state),
                 state_table=os.environ.get("STATE_TABLE") or "",
                 heartbeat_days=int(os.environ.get("HEARTBEAT_DAYS") or 7),
@@ -179,8 +220,12 @@ def parse_results(page: str) -> tuple[list, int]:
     return rows, total
 
 
-def add_row(roles: dict[str, dict], row: dict, site: str) -> None:
-    """Merge one results row into roles. Apple lists a role once per city."""
+def add_row(roles: dict[str, dict], row: dict, site: str, alert: bool) -> None:
+    """Merge one results row into roles. Apple lists a role once per city.
+
+    alert says whether the search that listed the row was already being watched; a
+    role listed only by newly added searches is recorded without a message.
+    """
     try:
         position_id = str(row["positionId"]).strip()
         title = str(row["postingTitle"]).strip()
@@ -196,7 +241,9 @@ def add_row(roles: dict[str, dict], row: dict, site: str) -> None:
                 "posted": str(row.get("postingDate") or ""),
                 "locations": [],
                 "url": f"{site}/details/{position_id}/{slug}".rstrip("/"),
+                "alert": False,
             }
+        role["alert"] = role["alert"] or alert
         for location in row.get("locations") or []:
             name = str(location.get("name") or "").strip()
             if name and name not in role["locations"]:
@@ -208,26 +255,65 @@ def add_row(roles: dict[str, dict], row: dict, site: str) -> None:
         ) from error
 
 
-def fetch_roles(search_url: str) -> dict[str, dict]:
-    """Fetch every page of the search and return its roles keyed by position ID, newest first."""
-    parts = urllib.parse.urlsplit(search_url)
+def posted_on(row: dict) -> date:
+    try:
+        return datetime.strptime(str(row.get("postingDate")), POSTED_FORMAT).date()
+    except ValueError as error:
+        raise CheckError(f"a posting date is not in the expected format ({error})") from error
+
+
+def fetch_search(search: Search, roles: dict[str, dict], alert: bool, since: date | None) -> None:
+    """Add the roles one search lists to roles. Rows posted before since are left out."""
+    parts = urllib.parse.urlsplit(search.url)
     locale = parts.path.strip("/").split("/")[0]
     site = f"{parts.scheme}://{parts.netloc}/{locale}"
-    roles: dict[str, dict] = {}
+    wanted = search.title.lower()
     page = 1
     while True:
-        rows, total = parse_results(http_get(page_url(search_url, page)))
-        if total > MAX_PAGES * PAGE_SIZE:
+        rows, total = parse_results(http_get(page_url(search.url, page)))
+        if page == 1 and not rows:
+            # A broken filter also returns nothing, and these searches have always had
+            # results, so an empty page means something is wrong, not "no roles".
+            raise CheckError(f"the search for {search.label} returned no results at all")
+        if not search.recent_only and total > MAX_PAGES * PAGE_SIZE:
             raise CheckError(
-                f"the search now returns {total} results, far more than expected, "
-                "so it may no longer be matching the exact phrase"
+                f"the search for {search.label} now returns {total} results, far more than "
+                "expected, so it may no longer be matching the exact phrase"
             )
+        finished = not rows or page * PAGE_SIZE >= total
         for row in rows:
-            add_row(roles, row, site)
-        if not rows or page * PAGE_SIZE >= total:
-            return roles
+            if since and posted_on(row) < since:
+                finished = True  # results are sorted newest first, so the rest are older still
+            elif not wanted or wanted in str(row.get("postingTitle") or "").lower():
+                add_row(roles, row, site, alert)
+        if finished:
+            return
+        if search.recent_only and page >= MAX_RECENT_PAGES:
+            log.warning("Stopped reading %s after %d pages", search.label, page)
+            return
         page += 1
         time.sleep(PAUSE_BETWEEN_PAGES)
+
+
+def fetch_roles(
+    searches: list[Search], watched: set[str], last_success: datetime | None, now: datetime
+) -> dict[str, dict]:
+    """Read every search and return the roles they list, keyed by position ID.
+
+    watched holds the keys of the searches that earlier runs already read.
+    """
+    roles: dict[str, dict] = {}
+    for number, search in enumerate(searches):
+        if number:
+            time.sleep(PAUSE_BETWEEN_PAGES)
+        already = search.key in watched
+        since = None
+        if search.recent_only:
+            # Counting back from the previous check means nothing posted between two
+            # checks is skipped, however long the gap between them was.
+            since = ((last_success if already and last_success else now) - timedelta(days=RECENT_DAYS)).date()
+        fetch_search(search, roles, already, since)
+    return roles
 
 
 # --- Telegram ------------------------------------------------------------------------
@@ -303,12 +389,24 @@ def alert_messages(new_roles: list[dict]) -> list[str]:
     return pack([header] + [role_block(role) for role in new_roles])
 
 
-def start_message(config: Config, role_count: int, search_changed: bool) -> str:
-    link = f'<a href="{esc(config.search_url)}">{"the new search" if search_changed else "your search"}</a>'
-    headline = "Now watching a different Apple search." if search_changed else "Apple job alerts are on."
+def search_links(searches: list[Search]) -> str:
+    return ", ".join(f'<a href="{esc(search.url)}">{esc(search.label)}</a>' for search in searches)
+
+
+def start_message(config: Config, role_count: int) -> str:
     return (
-        f"<b>{headline}</b>\n"
-        f"{role_count} roles are listed for {link} right now. "
+        "<b>Apple job alerts are on.</b>\n"
+        f"Watching: {search_links(config.searches)}.\n"
+        f"The {role_count} roles listed right now are recorded. "
+        "You'll get a message here when a new one appears."
+    )
+
+
+def added_message(added: list[Search], role_count: int) -> str:
+    return (
+        "<b>Apple job alerts now watch more.</b>\n"
+        f"Added: {search_links(added)}.\n"
+        f"The {role_count} roles listed there right now are recorded. "
         "You'll get a message here when a new one appears."
     )
 
@@ -346,6 +444,13 @@ def save_state(config: Config, state: dict) -> None:
     os.replace(temporary, path)  # atomic, so a crash cannot leave a half-written file
 
 
+def watched_searches(state: dict) -> set[str]:
+    """Keys of the searches earlier runs already read."""
+    if "searches" in state:
+        return set(state["searches"])
+    return {state["search_url"]} if state.get("search_url") else set()  # written by older versions
+
+
 def heartbeat_due(config: Config, state: dict, now: datetime) -> bool:
     last = state.get("last_message_at") or state.get("started_at")
     if config.heartbeat_days <= 0 or not last:
@@ -359,13 +464,15 @@ def heartbeat_due(config: Config, state: dict, now: datetime) -> bool:
 def record_success(config: Config, state: dict, roles: dict[str, dict], now: datetime, dry_run: bool) -> int:
     seen = state.get("seen") or {}
     first_run = not state.get("started_at")
-    search_changed = not first_run and state.get("search_url") != config.search_url
-    new_roles = [role for position_id, role in roles.items() if position_id not in seen]
+    watched = watched_searches(state)
+    added = [search for search in config.searches if search.key not in watched]
+    unseen = [role for position_id, role in roles.items() if position_id not in seen]
+    new_roles = [role for role in unseen if role["alert"]]  # the rest come only from added searches
 
     outbox: list[tuple[str, bool]] = []  # (text, send silently)
-    if first_run or search_changed:
+    if first_run:
         # Record what is already listed instead of announcing every role at once.
-        outbox.append((start_message(config, len(roles), search_changed), False))
+        outbox.append((start_message(config, len(roles)), False))
         log.info("%d roles listed; recording them as the starting point", len(roles))
     else:
         log.info("%d roles listed, %d new", len(roles), len(new_roles))
@@ -375,9 +482,12 @@ def record_success(config: Config, state: dict, roles: dict[str, dict], now: dat
             )
         if new_roles:
             outbox += [(text, False) for text in alert_messages(new_roles)]
+        if added:
+            quiet = len(unseen) - len(new_roles)
+            outbox.append((added_message(added, quiet), False))
+            log.info("%d search(es) added; recording their %d roles as the starting point", len(added), quiet)
         elif not outbox and heartbeat_due(config, state, now):
-            text = f"Still watching your Apple search. {len(roles)} roles are listed and none are new."
-            outbox.append((text, True))
+            outbox.append(("Still watching Apple's job listings. Nothing new has appeared.", True))
 
     for text, silent in outbox:
         if dry_run:
@@ -390,11 +500,12 @@ def record_success(config: Config, state: dict, roles: dict[str, dict], now: dat
     # Roles are marked as seen only after their message was delivered, so a failed
     # send is retried on the next run instead of being lost.
     stamp = now.isoformat(timespec="seconds")
-    for role in new_roles:
+    for role in unseen:
         seen[role["id"]] = {"title": role["title"], "first_seen": stamp}
+    state.pop("search_url", None)  # replaced by "searches"
     state.update(
         seen=seen,
-        search_url=config.search_url,
+        searches=[search.key for search in config.searches],
         last_success=stamp,
         last_count=len(roles),
         consecutive_failures=0,
@@ -446,11 +557,10 @@ def run(config: Config, dry_run: bool = False) -> int:
     now = datetime.now(timezone.utc)
 
     try:
-        roles = fetch_roles(config.search_url)
-        if not roles:
-            # A broken filter also returns nothing, and this search has always had
-            # results, so an empty page means something is wrong, not "no roles".
-            raise CheckError("the search returned no results at all")
+        last = state.get("last_success")
+        roles = fetch_roles(
+            config.searches, watched_searches(state), datetime.fromisoformat(last) if last else None, now
+        )
     except CheckError as error:
         return record_failure(config, state, str(error), now, dry_run)
 
