@@ -1,6 +1,6 @@
 # Apple job alert
 
-Get a Telegram message when a new role appears in an Apple careers search. Out of the box it watches three searches in the US and London: "Data Scientist" anywhere in the listing, and "Research Scientist" and "Machine Learning" in the title. You can point it at any other search.
+Get a Telegram message when a new role appears in an Apple careers search. Out of the box it watches four searches in the US and London: "Data Scientist" anywhere in the listing, "Research Scientist" or "Machine Learning" in the title, and titles with both "AI" and "Engineer". You can point it at any other search.
 
 It is one Python file with nothing to install. Run it from your own computer with cron, or on AWS so it works while your computer is off.
 
@@ -73,9 +73,10 @@ To watch that one search instead of the built-in ones, add it to `.env`:
 SEARCH_URL=paste-the-address-here
 ```
 
-To watch several, or on AWS, edit the `DEFAULT_SEARCHES` list near the top of `check_apple_jobs.py` and deploy again. Each entry is one address, with two options:
+To watch several, or on AWS, edit the `DEFAULT_SEARCHES` list near the top of `check_apple_jobs.py` and deploy again. Each entry is one address, with three options:
 
 - `title="..."` keeps only roles with that text in the title. Apple's own search also matches descriptions.
+- `title_words=("AI", "Engineer")` keeps only roles whose title has every one of those as a whole word, in any order.
 - `recent_only=True` is for searches with more than 200 results. It reads only the newest pages, so the address must contain `sort=newest`. Without it, a search over 200 results is treated as an error.
 
 When you add a search, the roles it already lists are recorded without alerts.

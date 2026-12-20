@@ -58,6 +58,10 @@ class Search:
 
     url: str  # the address of the search, copied from the browser
     title: str = ""  # keep only roles with this text in their title (any case); empty keeps them all
+    # Keep only roles whose title has every one of these as a whole word, in any
+    # order and any case: ("AI", "Engineer") keeps "AI Application Engineer" but
+    # not "AIML Engineer" or "AI Engineering Manager".
+    title_words: tuple = ()
     # For a search too big to read in full: read only the roles posted in the last
     # RECENT_DAYS days before the previous check. The address must sort by newest.
     recent_only: bool = False
@@ -65,15 +69,29 @@ class Search:
     @property
     def key(self) -> str:
         """Identifies this search in the saved state."""
-        if not self.title and not self.recent_only:
+        if not self.title and not self.title_words and not self.recent_only:
             return self.url
-        return f"{self.url} | title={self.title.lower()} | recent_only={self.recent_only}"
+        key = f"{self.url} | title={self.title.lower()} | recent_only={self.recent_only}"
+        if self.title_words:
+            key += " | words=" + ",".join(word.lower() for word in self.title_words)
+        return key
 
     @property
     def label(self) -> str:
         query = urllib.parse.parse_qs(urllib.parse.urlsplit(self.url).query).get("search", [""])[0]
         name = query.strip().strip('"') or "all roles"
-        return f"{name} (in the title)" if self.title else name
+        if self.title_words:
+            name = " + ".join(self.title_words)
+        return f"{name} (in the title)" if self.title or self.title_words else name
+
+    def keeps(self, title: str) -> bool:
+        """Whether a role with this title passes the title filters."""
+        title = title.lower()
+        if self.title.lower() not in title:
+            return False
+        return all(
+            re.search(rf"(?<![a-z0-9]){re.escape(word.lower())}(?![a-z0-9])", title) for word in self.title_words
+        )
 
 
 _SEARCH = "https://jobs.apple.com/en-us/search?search={}&sort=newest&location=united-states-USA+london-LND"
@@ -84,10 +102,12 @@ DEFAULT_SEARCHES = [
     # Apple matches the phrase in descriptions too, which gives about 900 results,
     # so this one is filtered by title and only its newest pages are read.
     Search(_SEARCH.format("%22Machine+Learning%22"), title="machine learning", recent_only=True),
+    # Titles with both "AI" and "Engineer", such as "AI Application Engineer".
+    Search(_SEARCH.format("AI"), title_words=("AI", "Engineer"), recent_only=True),
 ]
 PAGE_SIZE = 20  # rows Apple returns per results page
 MAX_PAGES = 10  # a search that grows past this is treated as broken, not walked
-RECENT_DAYS = 14  # how far back a recent_only search reads
+RECENT_DAYS = 7  # how far back a recent_only search reads
 MAX_RECENT_PAGES = 25  # the most pages a recent_only search reads in one check
 POSTED_FORMAT = "%b %d, %Y"  # how Apple writes a posting date, e.g. "Dec 19, 2026"
 PAUSE_BETWEEN_PAGES = 1.5  # seconds, to stay gentle on Apple's site
@@ -267,7 +287,6 @@ def fetch_search(search: Search, roles: dict[str, dict], alert: bool, since: dat
     parts = urllib.parse.urlsplit(search.url)
     locale = parts.path.strip("/").split("/")[0]
     site = f"{parts.scheme}://{parts.netloc}/{locale}"
-    wanted = search.title.lower()
     page = 1
     while True:
         rows, total = parse_results(http_get(page_url(search.url, page)))
@@ -284,7 +303,7 @@ def fetch_search(search: Search, roles: dict[str, dict], alert: bool, since: dat
         for row in rows:
             if since and posted_on(row) < since:
                 finished = True  # results are sorted newest first, so the rest are older still
-            elif not wanted or wanted in str(row.get("postingTitle") or "").lower():
+            elif search.keeps(str(row.get("postingTitle") or "")):
                 add_row(roles, row, site, alert)
         if finished:
             return
@@ -393,11 +412,15 @@ def search_links(searches: list[Search]) -> str:
     return ", ".join(f'<a href="{esc(search.url)}">{esc(search.label)}</a>' for search in searches)
 
 
+def listed(count: int) -> str:
+    return "The 1 role listed" if count == 1 else f"The {count} roles listed"
+
+
 def start_message(config: Config, role_count: int) -> str:
     return (
         "<b>Apple job alerts are on.</b>\n"
         f"Watching: {search_links(config.searches)}.\n"
-        f"The {role_count} roles listed right now are recorded. "
+        f"{listed(role_count)} right now {'is' if role_count == 1 else 'are'} recorded. "
         "You'll get a message here when a new one appears."
     )
 
@@ -406,7 +429,7 @@ def added_message(added: list[Search], role_count: int) -> str:
     return (
         "<b>Apple job alerts now watch more.</b>\n"
         f"Added: {search_links(added)}.\n"
-        f"The {role_count} roles listed there right now are recorded. "
+        f"{listed(role_count)} there right now {'is' if role_count == 1 else 'are'} recorded. "
         "You'll get a message here when a new one appears."
     )
 
