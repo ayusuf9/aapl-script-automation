@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
-"""Send a Telegram message when a new role appears in an Apple careers search.
+"""Send a Telegram message when a new role appears on Apple's or NVIDIA's careers site.
 
 Each run reads the searches listed in DEFAULT_SEARCHES below, compares the roles
 they list with the ones recorded in the state file, and sends one Telegram message
 for any role it has not seen before. The first run only records what is already
-listed, and so does the first run after a search is added.
+listed, and so does the first run after a search is added. Each company is checked
+on its own, so a problem with one site does not hold back alerts from the other.
 
 Run it on a schedule (cron, launchd or a cloud scheduler). It uses only the
 standard library and works on Python 3.9 or newer. On AWS Lambda the entry
@@ -63,8 +64,16 @@ class Search:
     # not "AIML Engineer" or "AI Engineering Manager".
     title_words: tuple = ()
     # For a search too big to read in full: read only the roles posted in the last
-    # RECENT_DAYS days before the previous check. The address must sort by newest.
+    # few days before the previous check (see SITES). The address must sort by newest.
     recent_only: bool = False
+
+    @property
+    def host(self) -> str:
+        return urllib.parse.urlsplit(self.url).netloc.lower()
+
+    @property
+    def company(self) -> str:
+        return SITES[self.host].company
 
     @property
     def key(self) -> str:
@@ -79,7 +88,7 @@ class Search:
     @property
     def label(self) -> str:
         query = urllib.parse.parse_qs(urllib.parse.urlsplit(self.url).query).get("search", [""])[0]
-        name = query.strip().strip('"') or "all roles"
+        name = query.strip().strip('"') or self.title or "all roles"
         if self.title_words:
             name = " + ".join(self.title_words)
         return f"{name} (in the title)" if self.title or self.title_words else name
@@ -94,27 +103,54 @@ class Search:
         )
 
 
-_SEARCH = "https://jobs.apple.com/en-us/search?search={}&sort=newest&location=united-states-USA+london-LND"
+@dataclass(frozen=True)
+class Site:
+    """How one careers site is read."""
+
+    company: str
+    newest: str  # what a search address contains when it sorts newest first
+    recent_days: int  # how far back a recent_only search reads
+    max_recent_pages: int  # the most pages a recent_only search reads in one check
+    pause: float  # seconds between two requests, to stay gentle on the site
+
+
+SITES = {
+    "jobs.apple.com": Site("Apple", "sort=newest", recent_days=7, max_recent_pages=25, pause=1.5),
+    # NVIDIA answers "too many requests" after a few dozen quick ones, so go slowly.
+    "jobs.nvidia.com": Site("NVIDIA", "sort_by=timestamp", recent_days=3, max_recent_pages=40, pause=3.0),
+}
+
+_APPLE = "https://jobs.apple.com/en-us/search?search={}&sort=newest&location=united-states-USA+london-LND"
+# NVIDIA's own keyword search is fuzzy (it matches most of its jobs), so its newest
+# postings in each country are read and the titles are matched here instead.
+_NVIDIA = "https://jobs.nvidia.com/careers?location={}&sort_by=timestamp"
 DEFAULT_SEARCHES = [
     # "Data Scientist" anywhere in the listing.
-    Search(_SEARCH.format("%22Data+Scientist%22")),
-    Search(_SEARCH.format("%22Research+Scientist%22"), title="research scientist"),
+    Search(_APPLE.format("%22Data+Scientist%22")),
+    Search(_APPLE.format("%22Research+Scientist%22"), title="research scientist"),
     # Apple matches the phrase in descriptions too, which gives about 900 results,
     # so this one is filtered by title and only its newest pages are read.
-    Search(_SEARCH.format("%22Machine+Learning%22"), title="machine learning", recent_only=True),
+    Search(_APPLE.format("%22Machine+Learning%22"), title="machine learning", recent_only=True),
     # Titles with both "AI" and "Engineer", such as "AI Application Engineer".
-    Search(_SEARCH.format("AI"), title_words=("AI", "Engineer"), recent_only=True),
+    Search(_APPLE.format("AI"), title_words=("AI", "Engineer"), recent_only=True),
+] + [
+    Search(_NVIDIA.format(country), recent_only=True, **title_filter)
+    for country in ("United+States", "United+Kingdom")
+    for title_filter in (
+        {"title": "Data Scientist"},
+        {"title": "Research Scientist"},
+        {"title": "Machine Learning"},
+        {"title_words": ("AI", "Engineer")},
+    )
 ]
 PAGE_SIZE = 20  # rows Apple returns per results page
+NVIDIA_PAGE_SIZE = 10  # rows NVIDIA returns per request
 MAX_PAGES = 10  # a search that grows past this is treated as broken, not walked
-RECENT_DAYS = 7  # how far back a recent_only search reads
-MAX_RECENT_PAGES = 25  # the most pages a recent_only search reads in one check
-POSTED_FORMAT = "%b %d, %Y"  # how Apple writes a posting date, e.g. "Dec 19, 2026"
-PAUSE_BETWEEN_PAGES = 1.5  # seconds, to stay gentle on Apple's site
+POSTED_FORMAT = "%b %d, %Y"  # how a posting date is written, e.g. "Dec 19, 2026"
 HTTP_TIMEOUT = 30  # seconds
 HTTP_ATTEMPTS = 3
 RETRY_PAUSE = 5  # seconds, multiplied by the attempt number
-USER_AGENT = "apple-jobs-alert/1.0 (personal job-alert script)"
+USER_AGENT = "job-alert-script/1.0 (personal job-alert script)"
 TELEGRAM_API = "https://api.telegram.org"
 TELEGRAM_MESSAGE_LIMIT = 3500  # Telegram allows 4096 characters; leave headroom
 FAILURE_REMINDER = timedelta(hours=24)  # repeat the "not working" warning this often
@@ -152,8 +188,13 @@ class Config:
         url = os.environ.get("SEARCH_URL")
         searches = [Search(url)] if url else list(DEFAULT_SEARCHES)
         for search in searches:
-            if search.recent_only and "sort=newest" not in search.url:
-                raise SystemExit(f"A recent_only search must have sort=newest in its address: {search.url}")
+            site = SITES.get(search.host)
+            if site is None:
+                raise SystemExit(f"Only {' and '.join(SITES)} searches are supported, not {search.url}")
+            if search.recent_only and site.newest not in search.url:
+                raise SystemExit(f"A recent_only search must have {site.newest} in its address: {search.url}")
+            if site.company == "NVIDIA" and not search.recent_only:
+                raise SystemExit(f"An NVIDIA search must set recent_only=True: {search.url}")
         try:
             return cls(
                 token=os.environ["TELEGRAM_BOT_TOKEN"],
@@ -180,7 +221,7 @@ def load_env_file(path: Path) -> None:
         os.environ.setdefault(key.strip(), value.strip().strip("'\""))
 
 
-# --- Reading Apple's search results -------------------------------------------------
+# --- Reading the careers sites -------------------------------------------------------
 
 
 def page_url(search_url: str, page: int) -> str:
@@ -192,9 +233,9 @@ def page_url(search_url: str, page: int) -> str:
     return urllib.parse.urlunsplit(parts._replace(query="&".join(query)))
 
 
-def http_get(url: str) -> str:
+def http_get(url: str, accept: str = "text/html") -> str:
     request = urllib.request.Request(
-        url, headers={"User-Agent": USER_AGENT, "Accept": "text/html", "Accept-Encoding": "gzip"}
+        url, headers={"User-Agent": USER_AGENT, "Accept": accept, "Accept-Encoding": "gzip"}
     )
     wanted = urllib.parse.urlsplit(url)
     problem = "unknown error"
@@ -219,6 +260,24 @@ def http_get(url: str) -> str:
         if attempt < HTTP_ATTEMPTS:
             time.sleep(RETRY_PAUSE * attempt)
     raise CheckError(f"could not load the results page ({problem})")
+
+
+_page_cache: dict[str, str] = {}  # pages already fetched in this run, by address
+_last_request: dict[str, float] = {}  # when each site was last asked for a page
+
+
+def get_page(url: str, accept: str = "text/html") -> str:
+    """Fetch a page once per run, leaving a pause between two requests to the same site."""
+    if url not in _page_cache:
+        host = urllib.parse.urlsplit(url).netloc.lower()
+        wait = _last_request.get(host, float("-inf")) + SITES[host].pause - time.monotonic()
+        if wait > 0:
+            time.sleep(wait)
+        try:
+            _page_cache[url] = http_get(url, accept)
+        finally:
+            _last_request[host] = time.monotonic()
+    return _page_cache[url]
 
 
 def parse_results(page: str) -> tuple[list, int]:
@@ -256,6 +315,7 @@ def add_row(roles: dict[str, dict], row: dict, site: str, alert: bool) -> None:
             slug = urllib.parse.quote(str(row.get("transformedPostingTitle") or ""))
             role = roles[position_id] = {
                 "id": position_id,
+                "company": "Apple",
                 "title": title,
                 "team": str((row.get("team") or {}).get("teamName") or ""),
                 "posted": str(row.get("postingDate") or ""),
@@ -282,14 +342,14 @@ def posted_on(row: dict) -> date:
         raise CheckError(f"a posting date is not in the expected format ({error})") from error
 
 
-def fetch_search(search: Search, roles: dict[str, dict], alert: bool, since: date | None) -> None:
-    """Add the roles one search lists to roles. Rows posted before since are left out."""
+def fetch_apple_search(search: Search, roles: dict[str, dict], alert: bool, since: date | None) -> None:
+    """Add the roles one Apple search lists to roles. Rows posted before since are left out."""
     parts = urllib.parse.urlsplit(search.url)
     locale = parts.path.strip("/").split("/")[0]
     site = f"{parts.scheme}://{parts.netloc}/{locale}"
     page = 1
     while True:
-        rows, total = parse_results(http_get(page_url(search.url, page)))
+        rows, total = parse_results(get_page(page_url(search.url, page)))
         if page == 1 and not rows:
             # A broken filter also returns nothing, and these searches have always had
             # results, so an empty page means something is wrong, not "no roles".
@@ -307,31 +367,101 @@ def fetch_search(search: Search, roles: dict[str, dict], alert: bool, since: dat
                 add_row(roles, row, site, alert)
         if finished:
             return
-        if search.recent_only and page >= MAX_RECENT_PAGES:
+        if search.recent_only and page >= SITES[search.host].max_recent_pages:
             log.warning("Stopped reading %s after %d pages", search.label, page)
             return
         page += 1
-        time.sleep(PAUSE_BETWEEN_PAGES)
+
+
+def nvidia_api_url(search_url: str, start: int) -> str:
+    """Return the address of NVIDIA's results data for a careers-page address."""
+    parts = urllib.parse.urlsplit(search_url)
+    asked = urllib.parse.parse_qs(parts.query)
+    query = {
+        "domain": "nvidia.com",
+        "query": asked.get("query", [""])[0],
+        "location": asked.get("location", [""])[0],
+        "start": start,
+        "sort_by": "timestamp",
+    }
+    return f"{parts.scheme}://{parts.netloc}/api/pcsx/search?{urllib.parse.urlencode(query)}"
+
+
+def fetch_nvidia_search(search: Search, roles: dict[str, dict], alert: bool, since: date | None) -> None:
+    """Add the roles one NVIDIA search lists to roles. Rows posted before since are left out."""
+    parts = urllib.parse.urlsplit(search.url)
+    max_pages = SITES[search.host].max_recent_pages
+    for page in range(max_pages):
+        try:
+            data = json.loads(get_page(nvidia_api_url(search.url, page * NVIDIA_PAGE_SIZE), "application/json"))["data"]
+            rows, total = data["positions"], int(data["count"])
+            if not isinstance(rows, list):
+                raise TypeError("the results are not a list")
+        except (ValueError, KeyError, TypeError) as error:
+            raise CheckError(
+                f"NVIDIA's results data has an unexpected shape ({type(error).__name__}: {error})"
+            ) from error
+        if page == 0 and not rows:
+            raise CheckError(f"the NVIDIA search for {search.label} returned no results at all")
+        recent = 0
+        for row in rows:
+            try:
+                position_id, title = str(row["id"]).strip(), str(row["name"]).strip()
+                posted = datetime.fromtimestamp(int(row["postedTs"]), timezone.utc).date()
+                if not position_id or not title:
+                    raise KeyError("empty ID or title")
+                places = [str(place).strip() for place in row.get("locations") or []]
+            except (KeyError, TypeError, ValueError, AttributeError, OverflowError, OSError) as error:
+                raise CheckError(
+                    f"an NVIDIA result is not in the expected format ({type(error).__name__}: {error})"
+                ) from error
+            if since and posted < since:
+                continue
+            recent += 1
+            if not search.keeps(title):
+                continue
+            key = f"nvidia:{position_id}"  # the prefix keeps NVIDIA's IDs apart from Apple's
+            role = roles.get(key)
+            if role is None:
+                role = roles[key] = {
+                    "id": key,
+                    "company": "NVIDIA",
+                    "title": title,
+                    "team": str(row.get("department") or ""),
+                    "posted": posted.strftime(POSTED_FORMAT),
+                    "locations": [],
+                    "url": f"{parts.scheme}://{parts.netloc}/careers/job/{position_id}",
+                    "alert": False,
+                }
+            role["alert"] = role["alert"] or alert
+            role["locations"] += [place for place in places if place and place not in role["locations"]]
+        # Results are sorted newest first, so a page with nothing recent ends the search.
+        if not recent or (page + 1) * NVIDIA_PAGE_SIZE >= total:
+            return
+    log.warning("Stopped reading NVIDIA's %s after %d pages", search.label, max_pages)
+
+
+FETCHERS = {"jobs.apple.com": fetch_apple_search, "jobs.nvidia.com": fetch_nvidia_search}
 
 
 def fetch_roles(
     searches: list[Search], watched: set[str], last_success: datetime | None, now: datetime
 ) -> dict[str, dict]:
-    """Read every search and return the roles they list, keyed by position ID.
+    """Read one company's searches and return the roles they list, keyed by role ID.
 
-    watched holds the keys of the searches that earlier runs already read.
+    watched holds the keys of the searches that earlier runs already read, and
+    last_success is when this company was last read without a problem.
     """
     roles: dict[str, dict] = {}
-    for number, search in enumerate(searches):
-        if number:
-            time.sleep(PAUSE_BETWEEN_PAGES)
+    for search in searches:
         already = search.key in watched
         since = None
         if search.recent_only:
             # Counting back from the previous check means nothing posted between two
             # checks is skipped, however long the gap between them was.
-            since = ((last_success if already and last_success else now) - timedelta(days=RECENT_DAYS)).date()
-        fetch_search(search, roles, already, since)
+            back = timedelta(days=SITES[search.host].recent_days)
+            since = ((last_success if already and last_success else now) - back).date()
+        FETCHERS[search.host](search, roles, already, since)
     return roles
 
 
@@ -380,7 +510,9 @@ def send_telegram(config: Config, text: str, silent: bool = False) -> None:
 
 def role_block(role: dict) -> str:
     lines = [f'<a href="{esc(role["url"])}">{esc(role["title"])}</a>']
-    detail = " · ".join(part for part in (role["team"], ", ".join(role["locations"])) if part)
+    # NVIDIA writes a location as "US, CA, Santa Clara", so commas cannot separate those.
+    separator = "; " if any("," in place for place in role["locations"]) else ", "
+    detail = " · ".join(part for part in (role["team"], separator.join(role["locations"])) if part)
     if detail:
         lines.append(esc(detail))
     if role["posted"]:
@@ -403,23 +535,34 @@ def pack(blocks: list[str], limit: int = TELEGRAM_MESSAGE_LIMIT) -> list[str]:
 
 
 def alert_messages(new_roles: list[dict]) -> list[str]:
-    count = len(new_roles)
-    header = "<b>New Apple role</b>" if count == 1 else f"<b>{count} new Apple roles</b>"
-    return pack([header] + [role_block(role) for role in new_roles])
+    blocks = []
+    for company in dict.fromkeys(role["company"] for role in new_roles):
+        group = [role for role in new_roles if role["company"] == company]
+        header = f"New {company} role" if len(group) == 1 else f"{len(group)} new {company} roles"
+        blocks += [f"<b>{esc(header)}</b>"] + [role_block(role) for role in group]
+    return pack(blocks)
 
 
 def search_links(searches: list[Search]) -> str:
-    return ", ".join(f'<a href="{esc(search.url)}">{esc(search.label)}</a>' for search in searches)
+    """List the searches by company, naming each title filter once."""
+    parts = []
+    for company in dict.fromkeys(search.company for search in searches):
+        links = {}  # label -> link; one company's searches in two countries share a label
+        for search in searches:
+            if search.company == company:
+                links.setdefault(search.label, f'<a href="{esc(search.url)}">{esc(search.label)}</a>')
+        parts.append(f"{esc(company)}: {', '.join(links.values())}")
+    return "; ".join(parts)
 
 
 def listed(count: int) -> str:
     return "The 1 role listed" if count == 1 else f"The {count} roles listed"
 
 
-def start_message(config: Config, role_count: int) -> str:
+def start_message(searches: list[Search], role_count: int) -> str:
     return (
-        "<b>Apple job alerts are on.</b>\n"
-        f"Watching: {search_links(config.searches)}.\n"
+        "<b>Job alerts are on.</b>\n"
+        f"Watching {search_links(searches)}.\n"
         f"{listed(role_count)} right now {'is' if role_count == 1 else 'are'} recorded. "
         "You'll get a message here when a new one appears."
     )
@@ -427,8 +570,8 @@ def start_message(config: Config, role_count: int) -> str:
 
 def added_message(added: list[Search], role_count: int) -> str:
     return (
-        "<b>Apple job alerts now watch more.</b>\n"
-        f"Added: {search_links(added)}.\n"
+        "<b>Job alerts now watch more.</b>\n"
+        f"Added {search_links(added)}.\n"
         f"{listed(role_count)} there right now {'is' if role_count == 1 else 'are'} recorded. "
         "You'll get a message here when a new one appears."
     )
@@ -474,6 +617,17 @@ def watched_searches(state: dict) -> set[str]:
     return {state["search_url"]} if state.get("search_url") else set()  # written by older versions
 
 
+HEALTH_KEYS = ("last_success", "consecutive_failures", "last_error", "last_failure", "failure_warned_at")
+
+
+def company_health(state: dict, company: str) -> dict:
+    """The part of the state that says how checks of one company have been going."""
+    if "companies" not in state:
+        # Older versions watched only Apple and kept these values at the top level.
+        state["companies"] = {"Apple": {key: state.pop(key) for key in HEALTH_KEYS if key in state}}
+    return state["companies"].setdefault(company, {})
+
+
 def heartbeat_due(config: Config, state: dict, now: datetime) -> bool:
     last = state.get("last_message_at") or state.get("started_at")
     if config.heartbeat_days <= 0 or not last:
@@ -484,25 +638,29 @@ def heartbeat_due(config: Config, state: dict, now: datetime) -> bool:
 # --- One run -------------------------------------------------------------------------
 
 
-def record_success(config: Config, state: dict, roles: dict[str, dict], now: datetime, dry_run: bool) -> int:
+def record_success(
+    config: Config, state: dict, roles: dict[str, dict], checked: list[str], now: datetime, dry_run: bool
+) -> None:
+    """Send what the companies in checked turned up and note it in state. Does not save."""
     seen = state.get("seen") or {}
     first_run = not state.get("started_at")
     watched = watched_searches(state)
-    added = [search for search in config.searches if search.key not in watched]
-    unseen = [role for position_id, role in roles.items() if position_id not in seen]
+    searches = [search for search in config.searches if search.company in checked]
+    added = [search for search in searches if search.key not in watched]
+    unseen = [role for role_id, role in roles.items() if role_id not in seen]
     new_roles = [role for role in unseen if role["alert"]]  # the rest come only from added searches
 
     outbox: list[tuple[str, bool]] = []  # (text, send silently)
     if first_run:
         # Record what is already listed instead of announcing every role at once.
-        outbox.append((start_message(config, len(roles)), False))
+        outbox.append((start_message(searches, len(roles)), False))
         log.info("%d roles listed; recording them as the starting point", len(roles))
     else:
         log.info("%d roles listed, %d new", len(roles), len(new_roles))
-        if state.get("failure_warned_at"):
-            outbox.append(
-                ("<b>Apple job alerts are working again.</b>\nThe search results can be read once more.", False)
-            )
+        for company in checked:
+            if company_health(state, company).get("failure_warned_at"):
+                text = f"<b>{esc(company)} job alerts are working again.</b>\nIts job listings can be read once more."
+                outbox.append((text, False))
         if new_roles:
             outbox += [(text, False) for text in alert_messages(new_roles)]
         if added:
@@ -510,7 +668,7 @@ def record_success(config: Config, state: dict, roles: dict[str, dict], now: dat
             outbox.append((added_message(added, quiet), False))
             log.info("%d search(es) added; recording their %d roles as the starting point", len(added), quiet)
         elif not outbox and heartbeat_due(config, state, now):
-            outbox.append(("Still watching Apple's job listings. Nothing new has appeared.", True))
+            outbox.append(("Still watching the job listings. Nothing new has appeared.", True))
 
     for text, silent in outbox:
         if dry_run:
@@ -518,7 +676,7 @@ def record_success(config: Config, state: dict, roles: dict[str, dict], now: dat
         else:
             send_telegram(config, text, silent)
     if dry_run:
-        return 0
+        return
 
     # Roles are marked as seen only after their message was delivered, so a failed
     # send is retried on the next run instead of being lost.
@@ -528,32 +686,33 @@ def record_success(config: Config, state: dict, roles: dict[str, dict], now: dat
     state.pop("search_url", None)  # replaced by "searches"
     state.update(
         seen=seen,
-        searches=[search.key for search in config.searches],
-        last_success=stamp,
+        # A search of a company that could not be read keeps the standing it had.
+        searches=[s.key for s in config.searches if s.company in checked or s.key in watched],
         last_count=len(roles),
-        consecutive_failures=0,
-        last_error=None,
-        failure_warned_at=None,
     )
+    for company in checked:
+        company_health(state, company).update(
+            last_success=stamp, consecutive_failures=0, last_error=None, failure_warned_at=None
+        )
     state.setdefault("started_at", stamp)
     if outbox:
         state["last_message_at"] = stamp
-    save_state(config, state)
-    return 0
 
 
-def record_failure(config: Config, state: dict, problem: str, now: datetime, dry_run: bool) -> int:
-    failures = int(state.get("consecutive_failures") or 0) + 1
-    log.error("Check failed (%d in a row): %s", failures, problem)
+def record_failure(config: Config, state: dict, company: str, problem: str, now: datetime, dry_run: bool) -> None:
+    """Note that one company could not be read, and warn once that has happened enough. Does not save."""
+    health = company_health(state, company)
+    failures = int(health.get("consecutive_failures") or 0) + 1
+    log.error("%s check failed (%d in a row): %s", company, failures, problem)
     stamp = now.isoformat(timespec="seconds")
-    state.update(consecutive_failures=failures, last_error=problem, last_failure=stamp)
+    health.update(consecutive_failures=failures, last_error=problem, last_failure=stamp)
 
-    warned_at = state.get("failure_warned_at")
+    warned_at = health.get("failure_warned_at")
     reminder_due = not warned_at or now - datetime.fromisoformat(warned_at) >= FAILURE_REMINDER
     if failures >= config.failure_alert_after and reminder_due:
         text = (
-            "<b>Apple job alerts are not working.</b>\n"
-            f"The last {failures} checks could not read the search results, so new roles would be missed.\n"
+            f"<b>{esc(company)} job alerts are not working.</b>\n"
+            f"The last {failures} checks could not read its job listings, so new roles there would be missed.\n"
             f"Latest problem: {esc(problem)}"
         )
         if dry_run:
@@ -561,12 +720,9 @@ def record_failure(config: Config, state: dict, problem: str, now: datetime, dry
         else:
             try:
                 send_telegram(config, text)
-                state["failure_warned_at"] = stamp
+                health["failure_warned_at"] = stamp
             except NotifyError as error:
                 log.error("Could not send the warning either (%s)", error)
-    if not dry_run:
-        save_state(config, state)
-    return 1
 
 
 def run(config: Config, dry_run: bool = False) -> int:
@@ -578,25 +734,40 @@ def run(config: Config, dry_run: bool = False) -> int:
         log.error("Cannot read the saved state in %s (%s). Fix or remove it, then run again.", where, error)
         return 2
     now = datetime.now(timezone.utc)
+    _page_cache.clear()
 
-    try:
-        last = state.get("last_success")
-        roles = fetch_roles(
-            config.searches, watched_searches(state), datetime.fromisoformat(last) if last else None, now
-        )
-    except CheckError as error:
-        return record_failure(config, state, str(error), now, dry_run)
+    # Each company is read on its own, so trouble with one site does not hold back the other.
+    watched = watched_searches(state)
+    roles: dict[str, dict] = {}
+    checked: list[str] = []
+    failed: dict[str, str] = {}
+    for company in dict.fromkeys(search.company for search in config.searches):
+        searches = [search for search in config.searches if search.company == company]
+        last = company_health(state, company).get("last_success")
+        try:
+            roles.update(fetch_roles(searches, watched, datetime.fromisoformat(last) if last else None, now))
+            checked.append(company)
+        except CheckError as error:
+            failed[company] = str(error)
 
-    try:
-        return record_success(config, state, roles, now, dry_run)
-    except NotifyError as error:
-        log.error("Could not send the Telegram message (%s). Nothing was saved, so the next run will retry.", error)
-        return 1
+    for company, problem in failed.items():
+        record_failure(config, state, company, problem, now, dry_run)
+    sent = True
+    if checked:
+        try:
+            record_success(config, state, roles, checked, now, dry_run)
+        except NotifyError as error:
+            # state was not touched for the companies that were read, so the next run retries them.
+            log.error("Could not send the Telegram message (%s). The next run will retry.", error)
+            sent = False
+    if not dry_run and (sent or failed):
+        save_state(config, state)
+    return 0 if sent and not failed else 1
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Send a Telegram message when a new role appears in an Apple careers search."
+        description="Send a Telegram message when a new role appears on Apple's or NVIDIA's careers site."
     )
     parser.add_argument("--dry-run", action="store_true", help="check, but send nothing and save nothing")
     args = parser.parse_args(argv)
@@ -617,7 +788,7 @@ def lambda_handler(event, context):
     event = event if isinstance(event, dict) else {}
     config = Config.from_env()
     if event.get("test_message"):
-        send_telegram(config, "Test message from the AWS copy of your Apple job alert. It can reach Telegram.")
+        send_telegram(config, "Test message from the AWS copy of your job alert. It can reach Telegram.")
         return {"sent": True}
     return {"exit_code": run(config, dry_run=bool(event.get("dry_run")))}
 

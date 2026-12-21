@@ -1,6 +1,6 @@
-# Apple job alert
+# Apple and NVIDIA job alert
 
-Get a Telegram message when a new role appears in an Apple careers search. Out of the box it watches four searches in the US and London: "Data Scientist" anywhere in the listing, "Research Scientist" or "Machine Learning" in the title, and titles with both "AI" and "Engineer". You can point it at any other search.
+Get a Telegram message when a new role appears on Apple's or NVIDIA's careers site. Out of the box it watches roles in the US and UK (London only, for Apple) whose title contains "Data Scientist", "Research Scientist", "Machine Learning", or both "AI" and "Engineer". For Apple, "Data Scientist" may also appear in the description. You can point it at other searches.
 
 It is one Python file with nothing to install. Run it from your own computer with cron, or on AWS so it works while your computer is off.
 
@@ -33,7 +33,7 @@ You need Python 3.9 or newer and a Telegram account.
    python3 check_apple_jobs.py             # the real thing
    ```
 
-   The first real run sends "Apple job alerts are on" and records the roles already listed. After that you only hear about new ones.
+   The first real run sends "Job alerts are on" and records the roles already listed. After that you only hear about new ones.
 
 ## Run it on a schedule
 
@@ -65,26 +65,24 @@ The Telegram settings are read from `.env` on the first deploy only. If you were
 
 ## Watch a different search
 
-Run a search on [jobs.apple.com](https://jobs.apple.com/en-us/search) and copy the address from your browser.
+The searches are the `DEFAULT_SEARCHES` list near the top of `check_apple_jobs.py`. Edit it and deploy again. Each entry is one address copied from your browser, with three options:
 
-To watch that one search instead of the built-in ones, add it to `.env`:
-
-```
-SEARCH_URL=paste-the-address-here
-```
-
-To watch several, or on AWS, edit the `DEFAULT_SEARCHES` list near the top of `check_apple_jobs.py` and deploy again. Each entry is one address, with three options:
-
-- `title="..."` keeps only roles with that text in the title. Apple's own search also matches descriptions.
+- `title="..."` keeps only roles with that text in the title.
 - `title_words=("AI", "Engineer")` keeps only roles whose title has every one of those as a whole word, in any order.
-- `recent_only=True` is for searches with more than 200 results. It reads only the newest pages, so the address must contain `sort=newest`. Without it, a search over 200 results is treated as an error.
+- `recent_only=True` reads only the newest pages, back a few days from the previous check. The address must sort newest first.
+
+**Apple:** run a search on [jobs.apple.com](https://jobs.apple.com/en-us/search). Its search also matches descriptions. A search over 200 results needs `recent_only=True` and `sort=newest`, or it is treated as an error.
+
+**NVIDIA:** its keyword search matches most jobs, so filter by title instead. Use `https://jobs.nvidia.com/careers?location=...&sort_by=timestamp` with `recent_only=True`. NVIDIA refuses requests that come too fast, so the script waits 3 seconds between pages.
+
+To watch a single search instead, set `SEARCH_URL=paste-the-address-here` in `.env`.
 
 When you add a search, the roles it already lists are recorded without alerts.
 
 ## Good to know
 
 - After 7 quiet days you get a silent "still watching" note, so you know it's alive.
-- If several checks in a row fail, it tells you, and tells you again when it recovers.
+- If several checks of a site fail in a row, it tells you, and tells you again when it recovers. A problem with one site does not hold back alerts from the other.
 - To alert a group, add the bot to it and use the group's chat ID, which starts with `-`.
 - The other settings are listed at the top of `check_apple_jobs.py`.
-- Apple's website terms don't allow automated access. This script makes a couple of requests per check, so use it at your own risk. The site's own saved-search email alerts are the official alternative.
+- Apple's website terms don't allow automated access. This script makes about 20 requests per check across both sites, so use it at your own risk. Apple's own saved-search email alerts are the official alternative.
