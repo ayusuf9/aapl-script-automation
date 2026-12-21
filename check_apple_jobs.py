@@ -150,6 +150,8 @@ POSTED_FORMAT = "%b %d, %Y"  # how a posting date is written, e.g. "Dec 19, 2026
 HTTP_TIMEOUT = 30  # seconds
 HTTP_ATTEMPTS = 3
 RETRY_PAUSE = 5  # seconds, multiplied by the attempt number
+RATE_LIMIT_PAUSE = 30  # the same after a site answers "too many requests" (HTTP 429)
+RATE_LIMIT_BUDGET = 150  # most seconds one run waits on rate limits, to stay inside its time limit
 USER_AGENT = "job-alert-script/1.0 (personal job-alert script)"
 TELEGRAM_API = "https://api.telegram.org"
 TELEGRAM_MESSAGE_LIMIT = 3500  # Telegram allows 4096 characters; leave headroom
@@ -240,6 +242,7 @@ def http_get(url: str, accept: str = "text/html") -> str:
     wanted = urllib.parse.urlsplit(url)
     problem = "unknown error"
     for attempt in range(1, HTTP_ATTEMPTS + 1):
+        pause = RETRY_PAUSE * attempt
         try:
             with urllib.request.urlopen(request, timeout=HTTP_TIMEOUT) as response:
                 body = response.read()
@@ -250,6 +253,15 @@ def http_get(url: str, accept: str = "text/html") -> str:
             problem = f"HTTP {error.code}"
             if error.code < 500 and error.code != 429:
                 break  # a client error will not fix itself on a retry
+            if error.code == 429:
+                # A rate limit takes longer to clear than a passing fault. Wait as long as
+                # the site asks, if it says, and stop once the run's allowance is used up.
+                asked = error.headers.get("Retry-After", "") if error.headers else ""
+                pause = max(RATE_LIMIT_PAUSE * attempt, int(asked) if asked.isdigit() else 0)
+                if pause > RATE_LIMIT_BUDGET - _rate_limit_waited[0]:
+                    break
+                if attempt < HTTP_ATTEMPTS:
+                    _rate_limit_waited[0] += pause
         except Exception as error:  # network trouble, timeouts, truncated or corrupt responses
             problem = f"{type(error).__name__}: {error}"
         else:
@@ -258,12 +270,13 @@ def http_get(url: str, accept: str = "text/html") -> str:
                 raise CheckError(f"the search URL now redirects to {landed.netloc}{landed.path}")
             return body.decode("utf-8", errors="replace")
         if attempt < HTTP_ATTEMPTS:
-            time.sleep(RETRY_PAUSE * attempt)
+            time.sleep(pause)
     raise CheckError(f"could not load the results page ({problem})")
 
 
 _page_cache: dict[str, str] = {}  # pages already fetched in this run, by address
 _last_request: dict[str, float] = {}  # when each site was last asked for a page
+_rate_limit_waited = [0]  # seconds this run has spent waiting on rate limits
 
 
 def get_page(url: str, accept: str = "text/html") -> str:
@@ -735,6 +748,7 @@ def run(config: Config, dry_run: bool = False) -> int:
         return 2
     now = datetime.now(timezone.utc)
     _page_cache.clear()
+    _rate_limit_waited[0] = 0
 
     # Each company is read on its own, so trouble with one site does not hold back the other.
     watched = watched_searches(state)
