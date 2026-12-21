@@ -59,7 +59,7 @@ aws/deploy.sh logs     # show the last day's log lines
 aws/deploy.sh remove   # delete everything again
 ```
 
-It checks at 8 am and 7 pm Pacific. To change that, edit the two marked lines in `aws/template.yaml` and run `aws/deploy.sh` again.
+It checks six times a day: 7 am, 10 am, 12 pm, 3 pm, 5 pm and 8 pm Pacific. To change that, edit the two marked lines in `aws/template.yaml` and run `aws/deploy.sh` again.
 
 The Telegram settings are read from `.env` on the first deploy only. If you were using cron, remove that line so you don't get every alert twice.
 

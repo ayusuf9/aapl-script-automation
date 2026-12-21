@@ -120,8 +120,8 @@ Resources:
     Type: AWS::Scheduler::Schedule
     Properties:
       Name: apple-jobs-alert-schedule
-      Description: Runs the Apple job alert check twice a day.
-      ScheduleExpression: cron(0 8,19 * * ? *) # <- 8:00 am and 7:00 pm every day
+      Description: Runs the job alert check six times a day.
+      ScheduleExpression: cron(0 7,10,12,15,17,20 * * ? *) # <- 7 am, 10 am, 12 pm, 3 pm, 5 pm and 8 pm every day
       ScheduleExpressionTimezone: America/Los_Angeles # <- in this time zone
       FlexibleTimeWindow:
         Mode: "OFF"
