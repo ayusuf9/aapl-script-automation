@@ -1,6 +1,6 @@
-# Apple and NVIDIA job alert
+# Apple, NVIDIA and Amazon job alert
 
-Get a Telegram message when a new role appears on Apple's or NVIDIA's careers site. Out of the box it watches roles in the US and UK (London only, for Apple) whose title contains "Data Scientist", "Research Scientist", "Machine Learning", or both "AI" and "Engineer". For Apple, "Data Scientist" may also appear in the description. You can point it at other searches.
+Get a Telegram message when a new role appears on Apple's, NVIDIA's or Amazon's careers site. Out of the box it watches roles in the US and UK (London only, for Apple; California only, for Amazon) whose title contains "Data Scientist", "Research Scientist", "Machine Learning", or both "AI" and "Engineer". For Apple, "Data Scientist" may also appear in the description. You can point it at other searches.
 
 It is one Python file with nothing to install. Run it from your own computer with cron, or on AWS so it works while your computer is off.
 
@@ -77,6 +77,8 @@ The searches are the `DEFAULT_SEARCHES` list near the top of `check_apple_jobs.p
 
 **NVIDIA:** its keyword search matches most jobs, so filter by title instead. Use `https://jobs.nvidia.com/careers?location=...&sort_by=timestamp` with `recent_only=True`. NVIDIA refuses requests that come too fast, so the script waits 3 seconds between pages.
 
+**Amazon:** search on [atoz.amazon](https://atoz.amazon/en-us/jobs/search) and copy the address. Its search is loose, so give every entry a title filter. The place in `loc=` must be listed in `AMAZON_PLACES` in the script (California to start with). A search over 200 results needs `recent_only=True`, which reads its newest 200. The results come from Amazon's older `amazon.jobs` site; if Amazon retires it, you get a "not working" warning.
+
 To watch a single Apple search instead, set `SEARCH_URL=paste-the-address-here` in `.env`.
 
 When you add a search, the roles it already lists are recorded without alerts.
@@ -84,9 +86,9 @@ When you add a search, the roles it already lists are recorded without alerts.
 ## Good to know
 
 - After 7 quiet days you get a silent "still watching" note, so you know it's alive.
-- If several checks of a site fail in a row, it tells you, and tells you again when it recovers. A problem with one site does not hold back alerts from the other.
+- If several checks of a site fail in a row, it tells you, and tells you again when it recovers. A problem with one site does not hold back alerts from the others.
 - To alert a group, add the bot to it and use the group's chat ID, which starts with `-`.
 - A role is remembered until no search has listed it for 90 days. If it is posted again after that, you hear about it again.
 - The other settings are listed at the top of `check_apple_jobs.py`.
 - The tests need nothing installed and touch no network: `python3 -m unittest discover tests`.
-- Apple's website terms don't allow automated access. This script makes about 20 requests per check across both sites, so use it at your own risk. Apple's own saved-search email alerts are the official alternative.
+- Apple's and Amazon's website terms don't allow automated access. This script makes about 25 requests per check across the three sites, so use it at your own risk. Apple's own saved-search email alerts are the official alternative.

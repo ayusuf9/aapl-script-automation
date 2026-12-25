@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""Send a Telegram message when a new role appears on Apple's or NVIDIA's careers site.
+"""Send a Telegram message when a new role appears on Apple's, NVIDIA's or Amazon's careers site.
 
 Each run reads the searches listed in DEFAULT_SEARCHES below, compares the roles
 they list with the ones recorded in the state file, and sends one Telegram message
 for any role it has not seen before. The first run only records what is already
 listed, and so does the first run after a search is added. Each company is checked
-on its own, so a problem with one site does not hold back alerts from the other.
+on its own, so a problem with one site does not hold back alerts from the others.
 
 Run it on a schedule (cron, launchd or a cloud scheduler). It uses only the
 standard library and works on Python 3.9 or newer. On AWS Lambda the entry
@@ -123,12 +123,17 @@ SITES = {
     "jobs.apple.com": Site("Apple", "sort=newest", recent_days=7, max_recent_pages=25, pause=1.5),
     # NVIDIA answers "too many requests" after a few dozen quick ones, so go slowly.
     "jobs.nvidia.com": Site("NVIDIA", "sort_by=timestamp", recent_days=3, max_recent_pages=40, pause=3.0),
+    # Amazon's results are read from its older site, always newest first, 100 at a time
+    # (see fetch_amazon_search). Its posting dates do not follow that order closely, so
+    # a recent_only search reads a fixed two pages and looks further back in days.
+    "atoz.amazon": Site("Amazon", "", recent_days=14, max_recent_pages=2, pause=2.5),
 }
 
 _APPLE = "https://jobs.apple.com/en-us/search?search={}&sort=newest&location=united-states-USA+london-LND"
 # NVIDIA's own keyword search is fuzzy (it matches most of its jobs), so its newest
 # postings in each country are read and the titles are matched here instead.
 _NVIDIA = "https://jobs.nvidia.com/careers?location={}&sort_by=timestamp"
+_AMAZON = "https://atoz.amazon/en-us/jobs/search?q={}&loc=CA%2C+United+States&distance=50"
 DEFAULT_SEARCHES = [
     # "Data Scientist" anywhere in the listing.
     Search(_APPLE.format("%22Data+Scientist%22")),
@@ -147,6 +152,14 @@ DEFAULT_SEARCHES = [
         {"title": "Machine Learning"},
         {"title_words": ("AI", "Engineer")},
     )
+] + [
+    # Amazon's search is loose (it lists Data Engineers for "data scientist"), so every
+    # one of these is filtered by title. The place is California: see AMAZON_PLACES.
+    Search(_AMAZON.format("data+scientist"), title="Data Scientist"),
+    Search(_AMAZON.format("research+scientist"), title="Research Scientist"),
+    Search(_AMAZON.format("AI+engineer"), title_words=("AI", "Engineer")),
+    # About 450 results, so only the newest are read.
+    Search(_AMAZON.format("machine+learning"), title="Machine Learning", recent_only=True),
 ]
 MAX_RESULTS = 200  # a search read in full that grows past this is treated as broken, not walked
 FORGET_AFTER_DAYS = 90  # a seen role no search has listed for this long is dropped from the state
@@ -197,16 +210,21 @@ class Config:
         for search in searches:
             site = SITES.get(search.host)
             if site is None:
-                raise SystemExit(f"Only {' and '.join(SITES)} searches are supported, not {search.url}")
+                raise SystemExit(f"Only {', '.join(SITES)} searches are supported, not {search.url}")
             if search.recent_only and site.newest not in search.url:
                 raise SystemExit(f"A recent_only search must have {site.newest} in its address: {search.url}")
+            if url and site.company != "Apple":
+                raise SystemExit(
+                    "SEARCH_URL can only be an Apple search. Add NVIDIA and Amazon searches to "
+                    "DEFAULT_SEARCHES in the script."
+                )
             if site.company == "NVIDIA" and not search.recent_only:
-                if url:
-                    raise SystemExit(
-                        "SEARCH_URL can only be an Apple search. Add NVIDIA searches to "
-                        "DEFAULT_SEARCHES in the script, with recent_only=True."
-                    )
                 raise SystemExit(f"An NVIDIA search must set recent_only=True: {search.url}")
+            if site.company == "Amazon":
+                try:
+                    amazon_api_url(search.url, 0)
+                except ValueError as error:
+                    raise SystemExit(f"{error}: {search.url}")
         try:
             return cls(
                 token=os.environ["TELEGRAM_BOT_TOKEN"],
@@ -290,11 +308,17 @@ _last_request: dict[str, float] = {}  # when each site was last asked for a page
 _rate_limit_waited = [0]  # seconds this run has spent waiting on rate limits
 
 
-def get_page(url: str, accept: str = "text/html") -> str:
-    """Fetch a page once per run, leaving a pause between two requests to the same site."""
+def get_page(url: str, accept: str = "text/html", pause: float | None = None) -> str:
+    """Fetch a page once per run, leaving a pause between two requests to the same site.
+
+    The pause is the one SITES gives for the address, unless the caller names one
+    because the page is fetched from a different host than the search's own.
+    """
     if url not in _page_cache:
         host = urllib.parse.urlsplit(url).netloc.lower()
-        wait = _last_request.get(host, float("-inf")) + SITES[host].pause - time.monotonic()
+        if pause is None:
+            pause = SITES[host].pause
+        wait = _last_request.get(host, float("-inf")) + pause - time.monotonic()
         if wait > 0:
             time.sleep(wait)
         try:
@@ -469,7 +493,124 @@ def fetch_nvidia_search(search: Search, roles: dict[str, dict], alert: bool, sin
     log.warning("Stopped reading NVIDIA's %s after %d pages", search.label, max_pages)
 
 
-FETCHERS = {"jobs.apple.com": fetch_apple_search, "jobs.nvidia.com": fetch_nvidia_search}
+# The atoz.amazon search page holds no results itself, and the call it loads them with
+# is closed to scripts by the site's robots.txt. Amazon's older site gives the same
+# results as JSON and allows it, so that is what is read.
+AMAZON_FEED = "https://www.amazon.jobs/en/search.json"
+AMAZON_PAGE_SIZE = 100  # the most the feed gives per request; asking for more returns nothing
+AMAZON_POSTED = "%B %d, %Y"  # how the feed writes a posting date, e.g. "December 9, 2026"
+# What the feed needs for each place a search address can name in "loc=". A role
+# counts as being in a place when any one of its locations is there.
+AMAZON_PLACES = {
+    "CA, United States": (("normalized_country_code[]", "USA"), ("normalized_state_name[]", "California")),
+}
+
+
+def amazon_api_url(search_url: str, offset: int) -> str:
+    """Return the address of Amazon's results data for an atoz.amazon search address."""
+    asked = urllib.parse.parse_qs(urllib.parse.urlsplit(search_url).query)
+    place = asked.get("loc", [""])[0]
+    if place not in AMAZON_PLACES:
+        raise ValueError(
+            f'An Amazon search must have one of these in "loc=": {"; ".join(AMAZON_PLACES)} '
+            "(add others to AMAZON_PLACES in the script)"
+        )
+    query = [
+        ("base_query", asked.get("q", [""])[0]),
+        *AMAZON_PLACES[place],
+        ("sort", "recent"),
+        ("result_limit", AMAZON_PAGE_SIZE),
+        ("offset", offset),
+    ]
+    return f"{AMAZON_FEED}?{urllib.parse.urlencode(query)}"
+
+
+def amazon_locations(row: dict) -> list[str]:
+    """Return the places one Amazon result lists, each once."""
+    names = []
+    for entry in row.get("locations") or []:
+        if isinstance(entry, str):  # each location arrives as JSON text
+            try:
+                entry = json.loads(entry)
+            except ValueError:
+                entry = {"normalizedLocation": entry}
+        if isinstance(entry, dict):
+            name = str(entry.get("normalizedLocation") or entry.get("location") or "").strip()
+            if name and name not in names:
+                names.append(name)
+    if not names:
+        fallback = str(row.get("normalized_location") or row.get("location") or "").strip()
+        names = [fallback] if fallback else []
+    return names
+
+
+def fetch_amazon_search(search: Search, roles: dict[str, dict], alert: bool, since: date | None) -> None:
+    """Add the roles one Amazon search lists to roles. Rows posted before since are left out."""
+    site = SITES[search.host]
+    parts = urllib.parse.urlsplit(search.url)
+    locale = parts.path.strip("/").split("/")[0]
+    offset = 0
+    for _ in range(site.max_recent_pages if search.recent_only else sys.maxsize):
+        try:
+            data = json.loads(get_page(amazon_api_url(search.url, offset), "application/json", site.pause))
+            if data.get("error"):
+                raise ValueError(f"it reported {str(data['error'])[:200]}")
+            rows, total = data["jobs"], int(data["hits"])
+            if not isinstance(rows, list):
+                raise TypeError("the results are not a list")
+        except (ValueError, KeyError, TypeError, AttributeError) as error:
+            raise CheckError(
+                f"Amazon's results data has an unexpected shape ({type(error).__name__}: {error})"
+            ) from error
+        if offset == 0 and not rows:
+            raise CheckError(f"the Amazon search for {search.label} returned no results at all")
+        if not search.recent_only and total > MAX_RESULTS:
+            raise CheckError(
+                f"the Amazon search for {search.label} now returns {total} results, far more "
+                "than expected; give it recent_only=True or a narrower search"
+            )
+        for row in rows:
+            try:
+                position_id, title = str(row["id_icims"]).strip(), str(row["title"]).strip()
+                # The day is sometimes padded with a second space.
+                posted = datetime.strptime(" ".join(str(row["posted_date"]).split()), AMAZON_POSTED).date()
+                if not position_id or not title:
+                    raise KeyError("empty ID or title")
+                places = amazon_locations(row)
+            except (KeyError, TypeError, ValueError, AttributeError) as error:
+                raise CheckError(
+                    f"an Amazon result is not in the expected format ({type(error).__name__}: {error})"
+                ) from error
+            # The feed is ordered by when a role was created, which its posting date does
+            # not always follow, so an old row is skipped without ending the search.
+            if (since and posted < since) or not search.keeps(title):
+                continue
+            key = f"amazon:{position_id}"  # the prefix keeps Amazon's IDs apart from the others'
+            role = roles.get(key)
+            if role is None:
+                role = roles[key] = {
+                    "id": key,
+                    "company": "Amazon",
+                    "title": title,
+                    "team": str(row.get("job_category") or ""),
+                    "posted": posted.strftime(POSTED_FORMAT),
+                    "locations": [],
+                    "url": f"{parts.scheme}://{parts.netloc}/{locale}/jobs/job/{urllib.parse.quote(position_id)}",
+                    "alert": False,
+                }
+            role["alert"] = role["alert"] or alert
+            role["locations"] += [place for place in places if place not in role["locations"]]
+        # The next request starts after the rows received, however many Amazon sends at once.
+        offset += len(rows)
+        if not rows or offset >= total:
+            return
+
+
+FETCHERS = {
+    "jobs.apple.com": fetch_apple_search,
+    "jobs.nvidia.com": fetch_nvidia_search,
+    "atoz.amazon": fetch_amazon_search,
+}
 
 
 def fetch_roles(

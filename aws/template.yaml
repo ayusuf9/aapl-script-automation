@@ -1,6 +1,6 @@
 AWSTemplateFormatVersion: "2010-09-09"
 Description: >-
-  Job alert. A Lambda function checks Apple and NVIDIA careers searches on a schedule
+  Job alert. A Lambda function checks Apple, NVIDIA and Amazon careers searches on a schedule
   and sends new roles to Telegram. The roles already seen are kept in a DynamoDB table.
 
 Parameters:
@@ -76,7 +76,7 @@ Resources:
     Type: AWS::Lambda::Function
     Properties:
       FunctionName: apple-jobs-alert
-      Description: Checks Apple and NVIDIA careers searches and sends new roles to Telegram.
+      Description: Checks Apple, NVIDIA and Amazon careers searches and sends new roles to Telegram.
       Runtime: python3.13
       Handler: check_apple_jobs.lambda_handler
       Code: ../build/lambda # filled in by "aws cloudformation package" (see deploy.sh)

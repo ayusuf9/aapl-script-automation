@@ -24,6 +24,7 @@ import check_apple_jobs as jobs  # noqa: E402
 NOW = datetime(2026, 12, 20, 12, tzinfo=timezone.utc)
 APPLE = "https://jobs.apple.com/en-us/search?search={}&sort=newest&location=united-states-USA"
 NVIDIA = "https://jobs.nvidia.com/careers?location={}&sort_by=timestamp"
+AMAZON = "https://atoz.amazon/en-us/jobs/search?q={}&loc=CA%2C+United+States&distance=50"
 
 DS = jobs.Search(APPLE.format("%22Data+Scientist%22"))
 ML = jobs.Search(APPLE.format("%22Machine+Learning%22"), title="machine learning", recent_only=True)
@@ -38,6 +39,10 @@ NV = [
         {"title_words": ("AI", "Engineer")},
     )
 ]
+AZ_DS = jobs.Search(AMAZON.format("data+scientist"), title="Data Scientist")
+AZ_AI = jobs.Search(AMAZON.format("AI+engineer"), title_words=("AI", "Engineer"))
+AZ_ML = jobs.Search(AMAZON.format("machine+learning"), title="Machine Learning", recent_only=True)
+AZ = [AZ_DS, AZ_AI, AZ_ML]
 
 
 def setUpModule():
@@ -80,14 +85,26 @@ def nvidia_row(position_id, title, days_ago=0, places=("US, CA, Santa Clara",)):
     }
 
 
+def amazon_row(position_id, title, days_ago=0, places=("San Francisco, California, USA",)):
+    day = Clock.current - timedelta(days=days_ago)
+    return {
+        "id_icims": str(position_id),
+        "title": title,
+        "posted_date": f"{day:%B} {day.day:2d}, {day.year}",  # Amazon pads a one-digit day with a space
+        "job_category": "Data Science",
+        "locations": [json.dumps({"normalizedLocation": place, "location": "US"}) for place in places],
+    }
+
+
 class AlertCase(unittest.TestCase):
-    """Runs the script against made-up Apple and NVIDIA listings and a made-up Telegram."""
+    """Runs the script against made-up Apple, NVIDIA and Amazon listings and a made-up Telegram."""
 
     def setUp(self):
         Clock.current = NOW
         self.apple = {}  # search text -> rows, newest first
         self.nvidia = {}  # location -> rows, newest first
-        self.apple_page_size, self.nvidia_page_size = 20, 10
+        self.amazon = {}  # search words -> rows, newest first
+        self.apple_page_size, self.nvidia_page_size, self.amazon_page_size = 20, 10, 100
         self.down = set()  # hosts that answer "too many requests"
         self.raw = {}  # host -> a page to return as it is
         self.requests = []
@@ -120,6 +137,18 @@ class AlertCase(unittest.TestCase):
                 return self.raw[parts.netloc]
             rows = self.nvidia[location]
             return json.dumps({"data": {"positions": rows[start : start + self.nvidia_page_size], "count": len(rows)}})
+        if parts.netloc == "www.amazon.jobs":
+            self.assertEqual(parts.path, "/en/search.json")
+            asked = (accept, query["sort"], query["normalized_country_code[]"], query["normalized_state_name[]"])
+            self.assertEqual(asked, ("application/json", ["recent"], ["USA"], ["California"]))
+            words, offset = query["base_query"][0], int(query["offset"][0])
+            self.requests.append((words, offset))
+            if parts.netloc in self.raw:
+                return self.raw[parts.netloc]
+            rows = self.amazon[words]
+            size = min(int(query["result_limit"][0]), self.amazon_page_size)
+            return json.dumps({"error": None, "hits": len(rows), "jobs": rows[offset : offset + size]})
+        self.assertEqual(parts.netloc, "jobs.apple.com")
         name, page = query["search"][0].strip('"'), int(query.get("page", ["1"])[0])
         self.requests.append((name, page))
         if parts.netloc in self.raw:
@@ -361,7 +390,154 @@ class ReadingNvidia(AlertCase):
                 self.assertIn(problem, self.state()["companies"]["NVIDIA"]["last_error"])
 
 
+class ReadingAmazon(AlertCase):
+    def start(self):
+        self.amazon["data scientist"] = [amazon_row(1, "Data Scientist II")]
+        self.amazon["AI engineer"] = [amazon_row(2, "Software Engineer, AI Agents")]
+        self.amazon["machine learning"] = [amazon_row(3, "Machine Learning Engineer")]
+        self.check(AZ)
+        self.later(hours=3)
+
+    def test_the_feed_address_for_a_search(self):
+        self.assertEqual(
+            jobs.amazon_api_url(AZ_DS.url, 100),
+            "https://www.amazon.jobs/en/search.json?base_query=data+scientist"
+            "&normalized_country_code%5B%5D=USA&normalized_state_name%5B%5D=California"
+            "&sort=recent&result_limit=100&offset=100",
+        )
+
+    def test_title_filters_role_ids_and_the_alert(self):
+        self.start()
+        self.assertEqual(sorted(self.state()["seen"]), ["amazon:1", "amazon:2", "amazon:3"])
+        places = ("Culver City, California, USA", "Seattle, Washington, USA", "Seattle, Washington, USA")
+        self.amazon["data scientist"] = [
+            amazon_row(10, "Data Engineer II"),  # the search is loose; the title decides
+            amazon_row(11, "Sr. Applied Scientist, Data"),
+            amazon_row(12, "Senior Data Scientist, Prime Video", days_ago=11, places=places),
+        ] + self.amazon["data scientist"]
+        self.amazon["AI engineer"].insert(0, amazon_row(13, "AI Engineering Manager"))
+        code, sent = self.check(AZ)
+        self.assertEqual((code, len(sent)), (0, 1))
+        self.assertIn("<b>New Amazon role</b>", sent[0])
+        self.assertIn(
+            '<a href="https://atoz.amazon/en-us/jobs/job/12">Senior Data Scientist, Prime Video</a>', sent[0]
+        )
+        self.assertIn("Data Science · Culver City, California, USA; Seattle, Washington, USA\n", sent[0])
+        self.assertIn("Posted Dec 09, 2026", sent[0], "the feed wrote December  9 with two spaces")
+        self.assertEqual(sorted(self.state()["seen"]), ["amazon:1", "amazon:12", "amazon:2", "amazon:3"])
+        self.later(hours=3)
+        self.assertEqual(self.check(AZ), (0, []))
+
+    def test_a_role_two_searches_list_is_one_alert(self):
+        self.start()
+        both = amazon_row(20, "Machine Learning Data Scientist")
+        self.amazon["data scientist"].insert(0, both)
+        self.amazon["machine learning"].insert(0, both)
+        _, sent = self.check(AZ)
+        self.assertEqual(len(sent), 1)
+        self.assertEqual(sent[0].count("<a href"), 1)
+
+    def test_one_request_per_search_when_the_results_fit(self):
+        self.start()
+        self.check(AZ)
+        self.assertEqual(self.requests, [("data scientist", 0), ("AI engineer", 0), ("machine learning", 0)])
+
+    def test_a_smaller_page_size_loses_no_rows(self):
+        self.amazon_page_size = 7
+        self.amazon["data scientist"] = [amazon_row(n, f"Data Scientist {n}") for n in range(20)]
+        self.check([AZ_DS])
+        self.assertEqual(self.requests, [("data scientist", 0), ("data scientist", 7), ("data scientist", 14)])
+        self.assertEqual(len(self.state()["seen"]), 20)
+
+    def test_a_big_search_reads_its_newest_two_pages_and_skips_old_postings(self):
+        # Amazon orders by creation date, so an old posting date can sit above a new one.
+        self.amazon["machine learning"] = (
+            [amazon_row(1, "Machine Learning Engineer, old date", days_ago=300)]
+            + [amazon_row(2, "Machine Learning Engineer")]
+            + [amazon_row(100 + n, "Software Engineer") for n in range(148)]
+            + [amazon_row(3, "Machine Learning Scientist", days_ago=13)]  # on the second page
+            + [amazon_row(300 + n, "Software Engineer") for n in range(60)]
+            + [amazon_row(4, "Machine Learning Engineer, third page")]
+        )
+        self.check([AZ_ML])
+        self.assertEqual(self.requests, [("machine learning", 0), ("machine learning", 100)])
+        self.assertEqual(sorted(self.state()["seen"]), ["amazon:2", "amazon:3"])
+        self.later(hours=3)
+        self.amazon["machine learning"][5:5] = [
+            amazon_row(5, "Machine Learning Engineer, reopened", days_ago=200),
+            amazon_row(6, "Machine Learning Engineer, new"),
+        ]
+        _, sent = self.check([AZ_ML])
+        self.assertEqual(len(sent), 1)
+        self.assertIn("Machine Learning Engineer, new", sent[0])
+        self.assertNotIn("reopened", sent[0])
+
+    def test_a_full_search_that_grows_too_big_is_a_failed_check(self):
+        self.amazon["data scientist"] = [amazon_row(n, f"Data Scientist {n}") for n in range(201)]
+        code, sent = self.check([AZ_DS])
+        self.assertEqual((code, sent), (jobs.EXIT_SITE, []))
+        self.assertIn("now returns 201 results", self.state()["companies"]["Amazon"]["last_error"])
+        self.assertEqual(self.requests, [("data scientist", 0)])
+
+    def test_problems_with_the_feed_count_as_a_failed_check(self):
+        row = amazon_row(1, "Data Scientist")
+        feed = lambda **reply: self.raw.update({"www.amazon.jobs": json.dumps(reply)})  # noqa: E731
+        cases = {
+            "no results at all": lambda: self.amazon.update({"data scientist": []}),
+            "unexpected shape": lambda: self.raw.update({"www.amazon.jobs": "{}"}),
+            "unexpected shape (TypeError": lambda: feed(error=None, hits=5, jobs=None),
+            "it reported search failed": lambda: feed(error="search failed", hits=0, jobs=[]),
+            "not in the expected format (KeyError": lambda: feed(error=None, hits=1, jobs=[{"title": "Data Scientist"}]),
+            "not in the expected format (ValueError": lambda: feed(
+                error=None, hits=1, jobs=[dict(row, posted_date="1 day ago")]
+            ),
+            "not in the expected format (TypeError": lambda: feed(error=None, hits=1, jobs=["Data Scientist"]),
+        }
+        for problem, arrange in cases.items():
+            with self.subTest(problem):
+                self.setUp()
+                arrange()
+                code, sent = self.check([AZ_DS])
+                self.assertEqual((code, sent), (jobs.EXIT_SITE, []))
+                self.assertIn(problem, self.state()["companies"]["Amazon"]["last_error"])
+
+    def test_locations_in_any_form_the_feed_uses(self):
+        self.assertEqual(
+            jobs.amazon_locations({"locations": ['{"location": "US, CA, Irvine"}', "Remote", 7, None]}),
+            ["US, CA, Irvine", "Remote"],
+        )
+        self.assertEqual(jobs.amazon_locations({"locations": [], "normalized_location": "Seattle"}), ["Seattle"])
+        self.assertEqual(jobs.amazon_locations({}), [])
+
+
 class AddingSearches(AlertCase):
+    def test_amazon_is_recorded_quietly_then_alerts(self):
+        self.apple["Data Scientist"] = [apple_row(1, "Data Scientist A")]
+        self.nvidia["United States"] = [nvidia_row(1, "Data Scientist")]
+        self.nvidia["United Kingdom"] = [nvidia_row(2, "Data Scientist UK")]
+        self.check([DS] + NV)
+        before = self.state()["seen"]
+        self.later(hours=3)
+        self.amazon["data scientist"] = [amazon_row(1, "Data Scientist II"), amazon_row(9, "Data Engineer")]
+        self.amazon["AI engineer"] = [amazon_row(2, "Software Engineer, AI Agents")]
+        self.amazon["machine learning"] = [amazon_row(3, "Machine Learning Engineer")]
+        code, sent = self.check([DS] + NV + AZ)
+        self.assertEqual((code, len(sent)), (0, 1))
+        self.assertIn("Job alerts now watch more.", sent[0])
+        self.assertIn("Amazon: ", sent[0])
+        self.assertIn(f'<a href="{jobs.esc(AZ_DS.url)}">Data Scientist (in the title)</a>', sent[0])
+        self.assertIn("The 3 roles listed there right now are recorded", sent[0])
+        seen = self.state()["seen"]
+        self.assertEqual(sorted(seen), ["1", "amazon:1", "amazon:2", "amazon:3", "nvidia:1", "nvidia:2"])
+        for role_id, entry in before.items():
+            self.assertEqual(seen[role_id]["first_seen"], entry["first_seen"])
+        self.later(hours=3)
+        self.amazon["data scientist"].insert(0, amazon_row(4, "Data Scientist, Alexa"))
+        code, sent = self.check([DS] + NV + AZ)
+        self.assertEqual((code, len(sent)), (0, 1))
+        self.assertIn("<b>New Amazon role</b>", sent[0])
+        self.assertIn("Data Scientist, Alexa", sent[0])
+
     def test_an_added_search_is_recorded_quietly_then_alerts(self):
         self.apple["Data Scientist"] = [apple_row(1, "Data Scientist A")]
         self.check([DS])
@@ -436,6 +612,35 @@ class WhenASiteFails(AlertCase):
         health = self.state()["companies"]
         self.assertEqual(health["NVIDIA"]["consecutive_failures"], 1)
         self.assertEqual(health["Apple"]["consecutive_failures"], 0)
+
+    def test_amazon_failing_does_not_hold_back_the_others_and_gets_its_own_warning(self):
+        self.start()
+        self.amazon["data scientist"] = [amazon_row(1, "Data Scientist II")]
+        searches = [DS] + NV + [AZ_DS]
+        self.check(searches)
+        self.later(hours=3)
+        self.down.add("www.amazon.jobs")
+        self.apple["Data Scientist"].insert(0, apple_row(2, "Data Scientist B"))
+        code, sent = self.check(searches, failure_alert_after=2)
+        self.assertEqual((code, len(sent)), (jobs.EXIT_SITE, 1))
+        self.assertIn("Data Scientist B", sent[0])
+        self.later(hours=3)
+        self.nvidia["United States"].insert(0, nvidia_row(5, "Data Scientist, Chips"))
+        code, sent = self.check(searches, failure_alert_after=2)
+        self.assertEqual((code, len(sent)), (jobs.EXIT_SITE, 2))
+        self.assertTrue(any("Data Scientist, Chips" in text for text in sent))
+        self.assertTrue(any("Amazon job alerts are not working." in text for text in sent))
+        health = self.state()["companies"]
+        self.assertEqual(
+            [health[company]["consecutive_failures"] for company in ("Apple", "NVIDIA", "Amazon")], [0, 0, 2]
+        )
+        self.down.clear()
+        self.later(hours=3)
+        self.amazon["data scientist"].insert(0, amazon_row(2, "Data Scientist, Outage"))
+        code, sent = self.check(searches, failure_alert_after=2)
+        self.assertEqual(code, 0)
+        self.assertTrue(any("Data Scientist, Outage" in text for text in sent))
+        self.assertTrue(any("Amazon job alerts are working again." in text for text in sent))
 
     def test_warning_after_enough_failures_then_a_daily_reminder_then_recovery(self):
         self.start()
@@ -599,12 +804,21 @@ class Settings(unittest.TestCase):
                 "title= | recent_only=True | words=ai,engineer",
             )
         ]
-        self.assertEqual([search.key for search in self.from_env().searches], expected)
+        amazon = "https://atoz.amazon/en-us/jobs/search?q={}&loc=CA%2C+United+States&distance=50"
+        added = [
+            amazon.format("data+scientist") + " | title=data scientist | recent_only=False",
+            amazon.format("research+scientist") + " | title=research scientist | recent_only=False",
+            amazon.format("AI+engineer") + " | title= | recent_only=False | words=ai,engineer",
+            amazon.format("machine+learning") + " | title=machine learning | recent_only=True",
+        ]
+        self.assertEqual([search.key for search in self.from_env().searches], expected + added)
 
     def test_look_back_and_pauses_per_site(self):
         apple, nvidia = jobs.SITES["jobs.apple.com"], jobs.SITES["jobs.nvidia.com"]
         self.assertEqual((apple.recent_days, apple.pause), (7, 1.5))
         self.assertEqual((nvidia.recent_days, nvidia.pause), (3, 3.0))
+        amazon = jobs.SITES["atoz.amazon"]
+        self.assertEqual((amazon.recent_days, amazon.max_recent_pages, amazon.pause), (14, 2, 2.5))
 
     def test_missing_telegram_settings_stop_the_run(self):
         with mock.patch.dict(os.environ, {}, clear=True), self.assertRaises(SystemExit) as stopped:
@@ -623,13 +837,27 @@ class Settings(unittest.TestCase):
     def test_another_site_is_refused(self):
         with self.assertRaises(SystemExit) as stopped:
             self.from_env(SEARCH_URL="https://example.com/jobs?search=x")
-        self.assertIn("Only jobs.apple.com and jobs.nvidia.com", str(stopped.exception))
+        self.assertIn("Only jobs.apple.com, jobs.nvidia.com, atoz.amazon searches", str(stopped.exception))
+
+    def test_search_url_cannot_be_an_amazon_address(self):
+        with self.assertRaises(SystemExit) as stopped:
+            self.from_env(SEARCH_URL=AZ_DS.url)
+        self.assertIn("SEARCH_URL can only be an Apple search", str(stopped.exception))
+
+    def test_an_amazon_search_for_a_place_the_script_does_not_know_is_refused(self):
+        elsewhere = jobs.Search("https://atoz.amazon/en-us/jobs/search?q=data+scientist&loc=WA%2C+United+States")
+        with mock.patch.object(jobs, "DEFAULT_SEARCHES", [DS, elsewhere]), self.assertRaises(SystemExit) as stopped:
+            self.from_env()
+        self.assertIn('must have one of these in "loc=": CA, United States', str(stopped.exception))
+        self.assertIn("loc=WA", str(stopped.exception))
 
     def test_labels(self):
         self.assertEqual(DS.label, "Data Scientist")
         self.assertEqual(ML.label, "Machine Learning (in the title)")
         self.assertEqual(AI.label, "AI + Engineer (in the title)")
         self.assertEqual(NV[0].label, "Data Scientist (in the title)")
+        self.assertEqual(AZ_DS.label, "Data Scientist (in the title)")
+        self.assertEqual(AZ_AI.label, "AI + Engineer (in the title)")
 
 
 class Reply(io.BytesIO):
@@ -750,6 +978,20 @@ class Fetching(unittest.TestCase):
             self.assertEqual(self.sleeps, [])
             self.assertEqual(jobs.get_page(other), "more")
         self.assertEqual(self.sleeps, [3.0])
+
+    def test_amazon_pages_come_from_its_older_site_with_amazons_pause(self):
+        first, second = jobs.amazon_api_url(AZ_DS.url, 0), jobs.amazon_api_url(AZ_DS.url, 100)
+        self.steps[:] = [Reply(b"ok", first), Reply(b"more", second)]
+        with mock.patch.object(jobs.time, "monotonic", return_value=1000.0):
+            self.assertEqual(jobs.get_page(first, "application/json", 2.5), "ok")
+            self.assertEqual(jobs.get_page(second, "application/json", 2.5), "more")
+        self.assertEqual(self.sleeps, [2.5])
+
+    def test_the_amazon_feed_moving_to_the_new_site_is_a_failure(self):
+        self.steps[:] = [Reply(b"<html>", "https://atoz.amazon/en-us/jobs/search")]
+        with self.assertRaises(jobs.CheckError) as failed:
+            jobs.http_get(jobs.amazon_api_url(AZ_DS.url, 0), "application/json")
+        self.assertIn("redirects to atoz.amazon/en-us/jobs/search", str(failed.exception))
 
 
 class Telegram(unittest.TestCase):
