@@ -31,6 +31,12 @@ script (real environment variables win):
 Usage:
   python3 check_apple_jobs.py             check now
   python3 check_apple_jobs.py --dry-run   check, but send nothing and save nothing
+
+Exit codes: 0 everything was read and sent; 1 a careers site could not be read
+(counted, and reported on Telegram after FAILURE_ALERT_AFTER in a row); 2 the saved
+state could not be read; 3 Telegram could not be reached.
+
+The tests are in tests/: python3 -m unittest discover tests
 """
 
 from __future__ import annotations
@@ -50,7 +56,6 @@ import urllib.request
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
-
 
 
 @dataclass(frozen=True)
@@ -143,9 +148,8 @@ DEFAULT_SEARCHES = [
         {"title_words": ("AI", "Engineer")},
     )
 ]
-PAGE_SIZE = 20  # rows Apple returns per results page
-NVIDIA_PAGE_SIZE = 10  # rows NVIDIA returns per request
-MAX_PAGES = 10  # a search that grows past this is treated as broken, not walked
+MAX_RESULTS = 200  # a search read in full that grows past this is treated as broken, not walked
+FORGET_AFTER_DAYS = 90  # a seen role no search has listed for this long is dropped from the state
 POSTED_FORMAT = "%b %d, %Y"  # how a posting date is written, e.g. "Dec 19, 2026"
 HTTP_TIMEOUT = 30  # seconds
 HTTP_ATTEMPTS = 3
@@ -156,6 +160,7 @@ USER_AGENT = "job-alert-script/1.0 (personal job-alert script)"
 TELEGRAM_API = "https://api.telegram.org"
 TELEGRAM_MESSAGE_LIMIT = 3500  # Telegram allows 4096 characters; leave headroom
 FAILURE_REMINDER = timedelta(hours=24)  # repeat the "not working" warning this often
+EXIT_OK, EXIT_SITE, EXIT_STATE, EXIT_NOTIFY = 0, 1, 2, 3  # see "Exit codes" at the top
 
 # Apple's results page embeds its data as a JSON string handed to JSON.parse.
 RESULTS_MARKER = re.compile(r"__staticRouterHydrationData\s*=\s*JSON\.parse\(\s*")
@@ -196,6 +201,11 @@ class Config:
             if search.recent_only and site.newest not in search.url:
                 raise SystemExit(f"A recent_only search must have {site.newest} in its address: {search.url}")
             if site.company == "NVIDIA" and not search.recent_only:
+                if url:
+                    raise SystemExit(
+                        "SEARCH_URL can only be an Apple search. Add NVIDIA searches to "
+                        "DEFAULT_SEARCHES in the script, with recent_only=True."
+                    )
                 raise SystemExit(f"An NVIDIA search must set recent_only=True: {search.url}")
         try:
             return cls(
@@ -270,6 +280,7 @@ def http_get(url: str, accept: str = "text/html") -> str:
                 raise CheckError(f"the search URL now redirects to {landed.netloc}{landed.path}")
             return body.decode("utf-8", errors="replace")
         if attempt < HTTP_ATTEMPTS:
+            log.warning("%s answered with %s; trying again in %d s", wanted.netloc, problem, pause)
             time.sleep(pause)
     raise CheckError(f"could not load the results page ({problem})")
 
@@ -360,19 +371,20 @@ def fetch_apple_search(search: Search, roles: dict[str, dict], alert: bool, sinc
     parts = urllib.parse.urlsplit(search.url)
     locale = parts.path.strip("/").split("/")[0]
     site = f"{parts.scheme}://{parts.netloc}/{locale}"
-    page = 1
+    page, read = 1, 0
     while True:
         rows, total = parse_results(get_page(page_url(search.url, page)))
         if page == 1 and not rows:
             # A broken filter also returns nothing, and these searches have always had
             # results, so an empty page means something is wrong, not "no roles".
             raise CheckError(f"the search for {search.label} returned no results at all")
-        if not search.recent_only and total > MAX_PAGES * PAGE_SIZE:
+        if not search.recent_only and total > MAX_RESULTS:
             raise CheckError(
                 f"the search for {search.label} now returns {total} results, far more than "
                 "expected, so it may no longer be matching the exact phrase"
             )
-        finished = not rows or page * PAGE_SIZE >= total
+        read += len(rows)  # counted, not assumed, in case Apple changes its page size
+        finished = not rows or read >= total
         for row in rows:
             if since and posted_on(row) < since:
                 finished = True  # results are sorted newest first, so the rest are older still
@@ -404,9 +416,10 @@ def fetch_nvidia_search(search: Search, roles: dict[str, dict], alert: bool, sin
     """Add the roles one NVIDIA search lists to roles. Rows posted before since are left out."""
     parts = urllib.parse.urlsplit(search.url)
     max_pages = SITES[search.host].max_recent_pages
-    for page in range(max_pages):
+    start = 0
+    for _ in range(max_pages):
         try:
-            data = json.loads(get_page(nvidia_api_url(search.url, page * NVIDIA_PAGE_SIZE), "application/json"))["data"]
+            data = json.loads(get_page(nvidia_api_url(search.url, start), "application/json"))["data"]
             rows, total = data["positions"], int(data["count"])
             if not isinstance(rows, list):
                 raise TypeError("the results are not a list")
@@ -414,7 +427,7 @@ def fetch_nvidia_search(search: Search, roles: dict[str, dict], alert: bool, sin
             raise CheckError(
                 f"NVIDIA's results data has an unexpected shape ({type(error).__name__}: {error})"
             ) from error
-        if page == 0 and not rows:
+        if start == 0 and not rows:
             raise CheckError(f"the NVIDIA search for {search.label} returned no results at all")
         recent = 0
         for row in rows:
@@ -449,7 +462,9 @@ def fetch_nvidia_search(search: Search, roles: dict[str, dict], alert: bool, sin
             role["alert"] = role["alert"] or alert
             role["locations"] += [place for place in places if place and place not in role["locations"]]
         # Results are sorted newest first, so a page with nothing recent ends the search.
-        if not recent or (page + 1) * NVIDIA_PAGE_SIZE >= total:
+        # The next request starts after the rows received, however many NVIDIA sends at once.
+        start += len(rows)
+        if not recent or start >= total:
             return
     log.warning("Stopped reading NVIDIA's %s after %d pages", search.label, max_pages)
 
@@ -533,27 +548,23 @@ def role_block(role: dict) -> str:
     return "\n".join(lines)
 
 
-def pack(blocks: list[str], limit: int = TELEGRAM_MESSAGE_LIMIT) -> list[str]:
-    """Join blocks with blank lines into as few messages as fit Telegram's size limit."""
-    messages, current = [], ""
-    for block in blocks:
-        if current and len(current) + 2 + len(block) > limit:
-            messages.append(current)
-            current = block
-        else:
-            current = f"{current}\n\n{block}" if current else block
-    if current:
-        messages.append(current)
-    return messages
-
-
-def alert_messages(new_roles: list[dict]) -> list[str]:
-    blocks = []
+def alert_batches(new_roles: list[dict], limit: int = TELEGRAM_MESSAGE_LIMIT) -> list[tuple[str, list[dict]]]:
+    """Return as few messages as fit Telegram's size limit, each with the roles it announces."""
+    blocks = []  # (text, role)
     for company in dict.fromkeys(role["company"] for role in new_roles):
         group = [role for role in new_roles if role["company"] == company]
         header = f"New {company} role" if len(group) == 1 else f"{len(group)} new {company} roles"
-        blocks += [f"<b>{esc(header)}</b>"] + [role_block(role) for role in group]
-    return pack(blocks)
+        # The header travels with its first role, so it never ends a message alone.
+        blocks.append((f"<b>{esc(header)}</b>\n\n{role_block(group[0])}", group[0]))
+        blocks += [(role_block(role), role) for role in group[1:]]
+    batches: list[tuple[str, list[dict]]] = []
+    for block, role in blocks:
+        if batches and len(batches[-1][0]) + 2 + len(block) <= limit:
+            text, carried = batches[-1]
+            batches[-1] = (f"{text}\n\n{block}", carried + [role])
+        else:
+            batches.append((block, [role]))
+    return batches
 
 
 def search_links(searches: list[Search]) -> str:
@@ -651,11 +662,20 @@ def heartbeat_due(config: Config, state: dict, now: datetime) -> bool:
 # --- One run -------------------------------------------------------------------------
 
 
+def remember(seen: dict, announced: list[dict], stamp: str) -> None:
+    for role in announced:
+        seen[role["id"]] = {"title": role["title"], "first_seen": stamp}
+
+
 def record_success(
     config: Config, state: dict, roles: dict[str, dict], checked: list[str], now: datetime, dry_run: bool
 ) -> None:
-    """Send what the companies in checked turned up and note it in state. Does not save."""
-    seen = state.get("seen") or {}
+    """Send what the companies in checked turned up and note it in state. Does not save.
+
+    If Telegram stops accepting messages part-way, NotifyError is raised with only the
+    roles already announced noted in state: the next run sends the rest and repeats none.
+    """
+    seen = state["seen"] = state.get("seen") or {}
     first_run = not state.get("started_at")
     watched = watched_searches(state)
     searches = [search for search in config.searches if search.company in checked]
@@ -663,42 +683,52 @@ def record_success(
     unseen = [role for role_id, role in roles.items() if role_id not in seen]
     new_roles = [role for role in unseen if role["alert"]]  # the rest come only from added searches
 
-    outbox: list[tuple[str, bool]] = []  # (text, send silently)
+    outbox: list[tuple[str, bool, list[dict]]] = []  # (text, send silently, the roles it announces)
     if first_run:
         # Record what is already listed instead of announcing every role at once.
-        outbox.append((start_message(searches, len(roles)), False))
+        outbox.append((start_message(searches, len(roles)), False, []))
         log.info("%d roles listed; recording them as the starting point", len(roles))
     else:
         log.info("%d roles listed, %d new", len(roles), len(new_roles))
         for company in checked:
             if company_health(state, company).get("failure_warned_at"):
                 text = f"<b>{esc(company)} job alerts are working again.</b>\nIts job listings can be read once more."
-                outbox.append((text, False))
-        if new_roles:
-            outbox += [(text, False) for text in alert_messages(new_roles)]
+                outbox.append((text, False, []))
+        outbox += [(text, False, announced) for text, announced in alert_batches(new_roles)]
         if added:
             quiet = len(unseen) - len(new_roles)
-            outbox.append((added_message(added, quiet), False))
+            outbox.append((added_message(added, quiet), False, []))
             log.info("%d search(es) added; recording their %d roles as the starting point", len(added), quiet)
         elif not outbox and heartbeat_due(config, state, now):
-            outbox.append(("Still watching the job listings. Nothing new has appeared.", True))
+            outbox.append(("Still watching the job listings. Nothing new has appeared.", True, []))
 
-    for text, silent in outbox:
+    # A role is marked as seen only after its message was delivered, so a failed send
+    # is retried on the next run instead of being lost.
+    stamp = now.isoformat(timespec="seconds")
+    for text, silent, announced in outbox:
         if dry_run:
             log.info("Would send%s:\n%s", " silently" if silent else "", text)
         else:
             send_telegram(config, text, silent)
+            remember(seen, announced, stamp)
     if dry_run:
         return
+    remember(seen, [role for role in unseen if role["id"] not in seen], stamp)  # from added searches
 
-    # Roles are marked as seen only after their message was delivered, so a failed
-    # send is retried on the next run instead of being lost.
-    stamp = now.isoformat(timespec="seconds")
-    for role in unseen:
-        seen[role["id"]] = {"title": role["title"], "first_seen": stamp}
+    # Note which roles are still listed, and forget the ones that have not been for a
+    # long time, so the state cannot grow without end. Nothing is forgotten on a run
+    # where a company could not be read.
+    today = now.date().isoformat()
+    for role_id in roles:
+        seen[role_id]["listed"] = today
+    if all(search.company in checked for search in config.searches):
+        forget_before = (now - timedelta(days=FORGET_AFTER_DAYS)).date().isoformat()
+        for role_id, entry in list(seen.items()):
+            if (entry.get("listed") or entry.get("first_seen") or today)[:10] < forget_before:
+                del seen[role_id]
+
     state.pop("search_url", None)  # replaced by "searches"
     state.update(
-        seen=seen,
         # A search of a company that could not be read keeps the standing it had.
         searches=[s.key for s in config.searches if s.company in checked or s.key in watched],
         last_count=len(roles),
@@ -745,7 +775,7 @@ def run(config: Config, dry_run: bool = False) -> int:
         # Starting over silently would hide new roles, so stop instead.
         where = f"table {config.state_table}" if config.state_table else f"file {config.state_file}"
         log.error("Cannot read the saved state in %s (%s). Fix or remove it, then run again.", where, error)
-        return 2
+        return EXIT_STATE
     now = datetime.now(timezone.utc)
     _page_cache.clear()
     _rate_limit_waited[0] = 0
@@ -771,12 +801,14 @@ def run(config: Config, dry_run: bool = False) -> int:
         try:
             record_success(config, state, roles, checked, now, dry_run)
         except NotifyError as error:
-            # state was not touched for the companies that were read, so the next run retries them.
+            # Only the roles whose message was delivered are noted, so the next run sends the rest.
             log.error("Could not send the Telegram message (%s). The next run will retry.", error)
             sent = False
-    if not dry_run and (sent or failed):
+    if not dry_run:
         save_state(config, state)
-    return 0 if sent and not failed else 1
+    if not sent:
+        return EXIT_NOTIFY
+    return EXIT_SITE if failed else EXIT_OK
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -797,6 +829,11 @@ def lambda_handler(event, context):
 
     The schedule sends an empty event. {"dry_run": true} checks without sending or
     saving, and {"test_message": true} only sends a test message.
+
+    A site that cannot be read is reported on Telegram by run(), so that still counts
+    as a finished run here. Problems Telegram cannot report (the state or Telegram
+    itself being out of reach) raise instead, which AWS records as a failed run and
+    the alarm in aws/template.yaml can pass on.
     """
     logging.getLogger().setLevel(logging.INFO)  # Lambda installs its own log handler
     event = event if isinstance(event, dict) else {}
@@ -804,7 +841,13 @@ def lambda_handler(event, context):
     if event.get("test_message"):
         send_telegram(config, "Test message from the AWS copy of your job alert. It can reach Telegram.")
         return {"sent": True}
-    return {"exit_code": run(config, dry_run=bool(event.get("dry_run")))}
+    dry_run = bool(event.get("dry_run"))
+    code = run(config, dry_run=dry_run)
+    if code in (EXIT_STATE, EXIT_NOTIFY) and not dry_run:
+        raise RuntimeError(
+            "the saved state could not be read" if code == EXIT_STATE else "Telegram could not be reached"
+        )
+    return {"exit_code": code}
 
 
 if __name__ == "__main__":

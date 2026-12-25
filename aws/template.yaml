@@ -1,6 +1,6 @@
 AWSTemplateFormatVersion: "2010-09-09"
 Description: >-
-  Apple job alert. A Lambda function checks an Apple careers search on a schedule
+  Job alert. A Lambda function checks Apple and NVIDIA careers searches on a schedule
   and sends new roles to Telegram. The roles already seen are kept in a DynamoDB table.
 
 Parameters:
@@ -12,6 +12,15 @@ Parameters:
     Type: String
     NoEcho: true
     Description: The chat the bot should message.
+  AlarmEmail:
+    Type: String
+    Default: ""
+    Description: >-
+      Optional. An address AWS emails when a run fails in a way Telegram cannot
+      report, or when no run happens for a day. Empty means no alarms.
+
+Conditions:
+  HasAlarmEmail: !Not [!Equals [!Ref AlarmEmail, ""]]
 
 Resources:
   # One item holds the whole state. 5 read and 5 write units sit inside
@@ -67,7 +76,7 @@ Resources:
     Type: AWS::Lambda::Function
     Properties:
       FunctionName: apple-jobs-alert
-      Description: Checks an Apple careers search and sends new roles to Telegram.
+      Description: Checks Apple and NVIDIA careers searches and sends new roles to Telegram.
       Runtime: python3.13
       Handler: check_apple_jobs.lambda_handler
       Code: ../build/lambda # filled in by "aws cloudformation package" (see deploy.sh)
@@ -81,8 +90,8 @@ Resources:
           TELEGRAM_BOT_TOKEN: !Ref TelegramBotToken
           TELEGRAM_CHAT_ID: !Ref TelegramChatId
           STATE_TABLE: !Ref StateTable
-          # With two checks a day, warn after the second failed check in a row
-          # rather than the third, which would be a full day later.
+          # Warn on Telegram after the second failed check of a site in a row. With
+          # six checks a day that is two to three hours; the script's own default is 3.
           FAILURE_ALERT_AFTER: "2"
 
   # A failed run is simply picked up by the next scheduled one, so nothing retries.
@@ -132,6 +141,77 @@ Resources:
         Input: "{}"
         RetryPolicy:
           MaximumRetryAttempts: 0
+
+  # The alarms below cover what the script cannot report on Telegram itself: a run
+  # that crashes or times out, the saved state or Telegram being out of reach, and
+  # the schedule no longer running. They exist only when AlarmEmail is set, and AWS
+  # asks that address to confirm the subscription before it sends anything.
+  AlarmTopic:
+    Type: AWS::SNS::Topic
+    Condition: HasAlarmEmail
+    Properties:
+      TopicName: apple-jobs-alert-alarms
+      Subscription:
+        - Protocol: email
+          Endpoint: !Ref AlarmEmail
+
+  AlarmTopicPolicy:
+    Type: AWS::SNS::TopicPolicy
+    Condition: HasAlarmEmail
+    Properties:
+      Topics:
+        - !Ref AlarmTopic
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: cloudwatch.amazonaws.com
+            Action: sns:Publish
+            Resource: !Ref AlarmTopic
+            Condition:
+              StringEquals:
+                aws:SourceAccount: !Ref AWS::AccountId
+
+  FailedRunAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Condition: HasAlarmEmail
+    Properties:
+      AlarmName: apple-jobs-alert-run-failed
+      AlarmDescription: A run of the job alert crashed, timed out, or could not reach its saved state or Telegram.
+      Namespace: AWS/Lambda
+      MetricName: Errors
+      Dimensions:
+        - Name: FunctionName
+          Value: !Ref Function
+      Statistic: Sum
+      Period: 3600
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - !Ref AlarmTopic
+
+  MissedRunsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Condition: HasAlarmEmail
+    Properties:
+      AlarmName: apple-jobs-alert-no-runs
+      AlarmDescription: The job alert has not run at all for a day.
+      Namespace: AWS/Lambda
+      MetricName: Invocations
+      Dimensions:
+        - Name: FunctionName
+          Value: !Ref Function
+      Statistic: Sum
+      Period: 86400
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: LessThanThreshold
+      TreatMissingData: breaching
+      AlarmActions:
+        - !Ref AlarmTopic
 
 Outputs:
   FunctionName:

@@ -1,5 +1,5 @@
 #!/bin/bash
-# Put the Apple job alert on AWS, or update it after editing check_apple_jobs.py.
+# Put the job alert on AWS, or update it after editing check_apple_jobs.py.
 #
 #   aws/deploy.sh           create or update everything
 #   aws/deploy.sh check     run the check on AWS without sending or saving anything
@@ -8,8 +8,9 @@
 #   aws/deploy.sh remove    delete everything this script created
 #
 # Needs the AWS command-line tool, signed in (run "aws login" if a command says the
-# session has expired). The first deployment reads the Telegram settings from .env
-# and carries the roles recorded in state.json over to AWS.
+# session has expired). Every deployment reads the Telegram settings, and the optional
+# ALARM_EMAIL, from .env. The first one also carries the roles recorded in state.json
+# over to AWS.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -50,27 +51,37 @@ deploy() {
   aws cloudformation package --template-file aws/template.yaml --s3-bucket "$BUCKET" \
     --output-template-file build/packaged.yaml >/dev/null
 
-  if aws cloudformation describe-stacks --stack-name "$STACK" >/dev/null 2>&1; then
-    # An update keeps the Telegram settings AWS already has.
-    aws cloudformation deploy --stack-name "$STACK" --template-file build/packaged.yaml \
-      --capabilities CAPABILITY_IAM --no-fail-on-empty-changeset
-  else
-    # First deployment: pass the Telegram settings through a private temporary file,
-    # so they never appear on a command line or in any output.
-    secrets="$(mktemp)"
-    python3 - .env >"$secrets" <<'PY'
+  # The settings come from .env on every deployment, so an update can never fall back
+  # to older values that AWS has stored. They go through a private temporary file, so
+  # they never appear on a command line or in any output.
+  secrets="$(mktemp)"
+  python3 - .env >"$secrets" <<'PY'
 import json, sys
 
-lines = [line.strip() for line in open(sys.argv[1], encoding="utf-8")]
-env = dict(line.split("=", 1) for line in lines if "=" in line and not line.startswith("#"))
+env = {}
+try:
+    lines = open(sys.argv[1], encoding="utf-8").read().splitlines()
+except OSError:
+    lines = []
+for line in lines:
+    line = line.strip()
+    if line and not line.startswith("#") and "=" in line:
+        key, value = line.split("=", 1)
+        env[key.strip()] = value.strip().strip("'\"")
+missing = [name for name in ("TELEGRAM_BOT_TOKEN", "TELEGRAM_CHAT_ID") if not env.get(name)]
+if missing:
+    sys.exit("Put " + " and ".join(missing) + " in .env before deploying.")
 json.dump(
-    ["TelegramBotToken=" + env["TELEGRAM_BOT_TOKEN"], "TelegramChatId=" + env["TELEGRAM_CHAT_ID"]],
+    [
+        "TelegramBotToken=" + env["TELEGRAM_BOT_TOKEN"],
+        "TelegramChatId=" + env["TELEGRAM_CHAT_ID"],
+        "AlarmEmail=" + env.get("ALARM_EMAIL", ""),  # optional; empty means no alarm emails
+    ],
     sys.stdout,
 )
 PY
-    aws cloudformation deploy --stack-name "$STACK" --template-file build/packaged.yaml \
-      --capabilities CAPABILITY_IAM --parameter-overrides "file://$secrets"
-  fi
+  aws cloudformation deploy --stack-name "$STACK" --template-file build/packaged.yaml \
+    --capabilities CAPABILITY_IAM --no-fail-on-empty-changeset --parameter-overrides "file://$secrets"
 
   # Carry the locally recorded roles over, unless AWS already has its own list.
   if [ -f state.json ]; then

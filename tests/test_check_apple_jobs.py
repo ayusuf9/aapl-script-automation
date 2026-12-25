@@ -1,0 +1,818 @@
+"""Offline tests for check_apple_jobs.py. Nothing here touches the network.
+
+Run them from the project folder:  python3 -m unittest discover tests
+"""
+
+import email.message
+import gzip
+import io
+import json
+import logging
+import os
+import sys
+import tempfile
+import unittest
+import urllib.error
+import urllib.parse
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from unittest import mock
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import check_apple_jobs as jobs  # noqa: E402
+
+NOW = datetime(2026, 12, 20, 12, tzinfo=timezone.utc)
+APPLE = "https://jobs.apple.com/en-us/search?search={}&sort=newest&location=united-states-USA"
+NVIDIA = "https://jobs.nvidia.com/careers?location={}&sort_by=timestamp"
+
+DS = jobs.Search(APPLE.format("%22Data+Scientist%22"))
+ML = jobs.Search(APPLE.format("%22Machine+Learning%22"), title="machine learning", recent_only=True)
+AI = jobs.Search(APPLE.format("AI"), title_words=("AI", "Engineer"), recent_only=True)
+NV = [
+    jobs.Search(NVIDIA.format(country), recent_only=True, **title_filter)
+    for country in ("United+States", "United+Kingdom")
+    for title_filter in (
+        {"title": "Data Scientist"},
+        {"title": "Research Scientist"},
+        {"title": "Machine Learning"},
+        {"title_words": ("AI", "Engineer")},
+    )
+]
+
+
+def setUpModule():
+    logging.disable(logging.CRITICAL)  # the failures staged here would fill the output with log lines
+
+
+def tearDownModule():
+    logging.disable(logging.NOTSET)
+
+
+class Clock(datetime):
+    """Stands in for datetime inside the script, so a test decides what time it is."""
+
+    current = NOW
+
+    @classmethod
+    def now(cls, tz=None):
+        return cls.current
+
+
+def apple_row(position_id, title, days_ago=0, city="Cupertino"):
+    return {
+        "positionId": str(position_id),
+        "postingTitle": title,
+        "postingDate": (Clock.current - timedelta(days=days_ago)).strftime("%b %d, %Y"),
+        "transformedPostingTitle": "the-role",
+        "team": {"teamName": "Hardware"},
+        "locations": [{"name": city}],
+    }
+
+
+def nvidia_row(position_id, title, days_ago=0, places=("US, CA, Santa Clara",)):
+    day = (Clock.current - timedelta(days=days_ago)).replace(hour=0, minute=0, second=0, microsecond=0)
+    return {
+        "id": position_id,
+        "name": title,
+        "postedTs": int(day.timestamp()),
+        "locations": list(places),
+        "department": "Research",
+    }
+
+
+class AlertCase(unittest.TestCase):
+    """Runs the script against made-up Apple and NVIDIA listings and a made-up Telegram."""
+
+    def setUp(self):
+        Clock.current = NOW
+        self.apple = {}  # search text -> rows, newest first
+        self.nvidia = {}  # location -> rows, newest first
+        self.apple_page_size, self.nvidia_page_size = 20, 10
+        self.down = set()  # hosts that answer "too many requests"
+        self.raw = {}  # host -> a page to return as it is
+        self.requests = []
+        self.sent = []  # (text, silent)
+        self.sends_that_work = None  # None means all of them
+        self.folder = tempfile.TemporaryDirectory()
+        self.addCleanup(self.folder.cleanup)
+        self.state_file = Path(self.folder.name) / "state.json"
+        jobs._last_request.clear()
+        for patcher in (
+            mock.patch.object(jobs, "http_get", self.fake_get),
+            mock.patch.object(jobs, "send_telegram", self.fake_send),
+            mock.patch.object(jobs, "datetime", Clock),
+            mock.patch.object(jobs.time, "sleep", lambda seconds: None),
+        ):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def fake_get(self, url, accept="text/html"):
+        parts = urllib.parse.urlsplit(url)
+        query = urllib.parse.parse_qs(parts.query, keep_blank_values=True)
+        if parts.netloc in self.down:
+            raise jobs.CheckError("could not load the results page (HTTP 429)")
+        if parts.netloc == "jobs.nvidia.com":
+            self.assertEqual(parts.path, "/api/pcsx/search")
+            self.assertEqual((accept, query["sort_by"], query["domain"]), ("application/json", ["timestamp"], ["nvidia.com"]))
+            location, start = query["location"][0], int(query["start"][0])
+            self.requests.append((location, start))
+            if parts.netloc in self.raw:
+                return self.raw[parts.netloc]
+            rows = self.nvidia[location]
+            return json.dumps({"data": {"positions": rows[start : start + self.nvidia_page_size], "count": len(rows)}})
+        name, page = query["search"][0].strip('"'), int(query.get("page", ["1"])[0])
+        self.requests.append((name, page))
+        if parts.netloc in self.raw:
+            return self.raw[parts.netloc]
+        rows = self.apple[name]
+        shown = rows[(page - 1) * self.apple_page_size : page * self.apple_page_size]
+        payload = {"loaderData": {"search": {"searchResults": shown, "totalRecords": len(rows)}}}
+        return "<script>window.__staticRouterHydrationData = JSON.parse(" + json.dumps(json.dumps(payload)) + ");</script>"
+
+    def fake_send(self, config, text, silent=False):
+        if self.sends_that_work is not None:
+            if self.sends_that_work == 0:
+                raise jobs.NotifyError("Telegram is down")
+            self.sends_that_work -= 1
+        self.sent.append((text, silent))
+
+    def check(self, searches, dry_run=False, failure_alert_after=3):
+        """Run one check. Returns (exit code, the messages it sent)."""
+        config = jobs.Config(
+            token="TOKEN",
+            chat_id="CHAT",
+            searches=list(searches),
+            state_file=self.state_file,
+            state_table="",
+            heartbeat_days=7,
+            failure_alert_after=failure_alert_after,
+        )
+        before = len(self.sent)
+        self.requests.clear()
+        code = jobs.run(config, dry_run=dry_run)
+        return code, [text for text, _ in self.sent[before:]]
+
+    def later(self, **gap):
+        Clock.current += timedelta(**gap)
+
+    def state(self):
+        return json.loads(self.state_file.read_text(encoding="utf-8"))
+
+
+class FirstRunAndAlerts(AlertCase):
+    def test_first_run_records_roles_and_sends_one_start_message(self):
+        self.apple["Data Scientist"] = [apple_row(1, "Data Scientist A"), apple_row(2, "Data Scientist B")]
+        code, sent = self.check([DS])
+        self.assertEqual(code, 0)
+        self.assertEqual(len(sent), 1)
+        self.assertIn("Job alerts are on.", sent[0])
+        self.assertIn("The 2 roles listed right now are recorded", sent[0])
+        self.assertEqual(set(self.state()["seen"]), {"1", "2"})
+
+    def test_a_new_role_is_alerted_once(self):
+        self.apple["Data Scientist"] = [apple_row(1, "Data Scientist A")]
+        self.check([DS])
+        self.later(hours=3)
+        self.assertEqual(self.check([DS]), (0, []))
+        self.apple["Data Scientist"].insert(0, apple_row(3, "Data Scientist <Maps>", city="Seattle"))
+        code, sent = self.check([DS])
+        self.assertEqual((code, len(sent)), (0, 1))
+        self.assertIn("<b>New Apple role</b>", sent[0])
+        self.assertIn('<a href="https://jobs.apple.com/en-us/details/3/the-role">Data Scientist &lt;Maps&gt;</a>', sent[0])
+        self.assertIn("Hardware · Seattle", sent[0])
+        self.assertIn("Posted Dec 20, 2026", sent[0])
+        self.assertEqual(self.check([DS]), (0, []))
+
+    def test_a_role_in_two_cities_is_one_alert_with_both(self):
+        self.apple["Data Scientist"] = [apple_row(1, "Data Scientist A")]
+        self.check([DS])
+        self.apple["Data Scientist"] = [
+            apple_row(5, "Data Scientist B", city="Cupertino"),
+            apple_row(5, "Data Scientist B", city="London"),
+        ] + self.apple["Data Scientist"]
+        _, sent = self.check([DS])
+        self.assertEqual(len(sent), 1)
+        self.assertEqual(sent[0].count("<a href"), 1)
+        self.assertIn("Cupertino, London", sent[0])
+
+    def test_several_new_roles_share_one_message_by_company(self):
+        self.apple["Data Scientist"] = [apple_row(1, "Data Scientist A")]
+        self.nvidia["United States"] = [nvidia_row(10, "Data Scientist, Ads")]
+        self.nvidia["United Kingdom"] = [nvidia_row(11, "Software Engineer")]
+        self.check([DS] + NV)
+        self.later(hours=3)
+        self.apple["Data Scientist"] = [apple_row(2, "Data Scientist B"), apple_row(3, "Data Scientist C")] + self.apple["Data Scientist"]
+        self.nvidia["United States"].insert(0, nvidia_row(12, "Senior Data Scientist", places=("US, CA, Santa Clara", "US, TX, Austin")))
+        code, sent = self.check([DS] + NV)
+        self.assertEqual((code, len(sent)), (0, 1))
+        self.assertIn("<b>2 new Apple roles</b>", sent[0])
+        self.assertIn("<b>New NVIDIA role</b>", sent[0])
+        self.assertIn('<a href="https://jobs.nvidia.com/careers/job/12">Senior Data Scientist</a>', sent[0])
+        self.assertIn("Research · US, CA, Santa Clara; US, TX, Austin", sent[0])
+        self.assertIn("nvidia:12", self.state()["seen"])
+
+    def test_dry_run_sends_nothing_and_saves_nothing(self):
+        self.apple["Data Scientist"] = [apple_row(1, "Data Scientist A")]
+        self.check([DS])
+        saved = self.state_file.read_bytes()
+        self.apple["Data Scientist"].insert(0, apple_row(2, "Data Scientist B"))
+        self.assertEqual(self.check([DS], dry_run=True), (0, []))
+        self.assertEqual(self.state_file.read_bytes(), saved)
+        _, sent = self.check([DS])
+        self.assertEqual(len(sent), 1)
+
+    def test_quiet_week_sends_one_silent_note(self):
+        self.apple["Data Scientist"] = [apple_row(1, "Data Scientist A")]
+        self.check([DS])
+        self.later(days=6)
+        self.assertEqual(self.check([DS])[1], [])
+        self.later(days=2)
+        self.assertEqual(self.check([DS])[1], ["Still watching the job listings. Nothing new has appeared."])
+        self.assertTrue(self.sent[-1][1], "the note is sent silently")
+        self.later(days=1)
+        self.assertEqual(self.check([DS])[1], [])
+
+
+class ReadingApple(AlertCase):
+    def test_title_filter_keeps_only_matching_titles(self):
+        self.apple["Machine Learning"] = [apple_row(1, "Machine Learning Engineer")]
+        self.check([ML])
+        self.apple["Machine Learning"] = [
+            apple_row(2, "Senior MACHINE LEARNING Researcher"),
+            apple_row(3, "Software Engineer"),  # mentions the phrase only in its description
+        ] + self.apple["Machine Learning"]
+        _, sent = self.check([ML])
+        self.assertEqual(len(sent), 1)
+        self.assertIn("Senior MACHINE LEARNING Researcher", sent[0])
+        self.assertNotIn("Software Engineer", sent[0])
+
+    def test_title_words_must_all_be_whole_words(self):
+        self.apple["AI"] = [apple_row(1, "AI Engineer")]
+        self.check([AI])
+        self.apple["AI"] = [
+            apple_row(2, "AI Application Engineer"),
+            apple_row(3, "Engineer, Generative AI"),
+            apple_row(4, "AIML Engineer"),
+            apple_row(5, "AI Engineering Manager"),
+            apple_row(6, "Retail Specialist"),
+        ] + self.apple["AI"]
+        _, sent = self.check([AI])
+        self.assertEqual(sorted(self.state()["seen"]), ["1", "2", "3"])
+        self.assertIn("<b>2 new Apple roles</b>", sent[0])
+
+    def test_a_full_search_reads_every_page(self):
+        self.apple["Data Scientist"] = [apple_row(n, f"Data Scientist {n}") for n in range(45)]
+        self.check([DS])
+        self.assertEqual(self.requests, [("Data Scientist", 1), ("Data Scientist", 2), ("Data Scientist", 3)])
+        self.assertEqual(len(self.state()["seen"]), 45)
+
+    def test_a_recent_search_stops_at_the_first_older_row(self):
+        self.apple["Machine Learning"] = [apple_row(n, f"Machine Learning {n}", days_ago=1) for n in range(25)] + [
+            apple_row(100 + n, f"Machine Learning old {n}", days_ago=30) for n in range(35)
+        ]
+        self.check([ML])
+        self.assertEqual(self.requests, [("Machine Learning", 1), ("Machine Learning", 2)])
+        self.assertEqual(len(self.state()["seen"]), 25)
+
+    def test_a_smaller_page_size_loses_no_rows(self):
+        self.apple_page_size = 8
+        self.apple["Data Scientist"] = [apple_row(n, f"Data Scientist {n}") for n in range(20)]
+        self.check([DS])
+        self.assertEqual(len(self.state()["seen"]), 20)
+
+    def test_problems_with_the_page_count_as_a_failed_check(self):
+        cases = {
+            "no results at all": lambda: self.apple.update({"Data Scientist": []}),
+            "far more than expected": lambda: self.apple.update(
+                {"Data Scientist": [apple_row(n, f"Data Scientist {n}") for n in range(201)]}
+            ),
+            "no longer contains the data": lambda: self.raw.update({"jobs.apple.com": "<html>redesigned</html>"}),
+            "unexpected shape": lambda: self.raw.update(
+                {"jobs.apple.com": 'x __staticRouterHydrationData = JSON.parse("{}");'}
+            ),
+        }
+        for problem, arrange in cases.items():
+            with self.subTest(problem):
+                self.setUp()
+                arrange()
+                code, sent = self.check([DS])
+                self.assertEqual((code, sent), (jobs.EXIT_SITE, []))
+                health = self.state()["companies"]["Apple"]
+                self.assertEqual(health["consecutive_failures"], 1)
+                self.assertIn(problem, health["last_error"])
+
+
+class ReadingNvidia(AlertCase):
+    def test_each_page_is_requested_once_for_all_title_filters(self):
+        self.nvidia["United States"] = [nvidia_row(n, f"Data Scientist {n}") for n in range(25)]
+        self.nvidia["United Kingdom"] = [nvidia_row(100 + n, f"AI Research Engineer {n}") for n in range(3)]
+        self.check(NV)
+        self.assertEqual(
+            self.requests, [("United States", 0), ("United States", 10), ("United States", 20), ("United Kingdom", 0)]
+        )
+        self.assertEqual(len(self.state()["seen"]), 28)
+
+    def test_reading_stops_after_a_page_with_nothing_recent(self):
+        self.nvidia["United Kingdom"] = [nvidia_row(999, "Machine Learning Engineer")]
+        self.nvidia["United States"] = [nvidia_row(n, f"Data Scientist {n}", days_ago=1) for n in range(12)] + [
+            nvidia_row(100 + n, f"Data Scientist old {n}", days_ago=20) for n in range(30)
+        ]
+        self.check(NV)
+        self.assertEqual(self.requests[:3], [("United States", 0), ("United States", 10), ("United States", 20)])
+        self.assertEqual(len(self.requests), 4)
+        self.assertEqual(len(self.state()["seen"]), 13)
+
+    def test_a_smaller_page_size_loses_no_rows(self):
+        self.nvidia_page_size = 5
+        self.nvidia["United States"] = [nvidia_row(n, f"Data Scientist {n}") for n in range(12)]
+        self.nvidia["United Kingdom"] = [nvidia_row(50, "Data Scientist UK")]
+        self.check(NV)
+        self.assertEqual(len(self.state()["seen"]), 13)
+
+    def test_title_filters_and_role_ids(self):
+        self.nvidia["United States"] = [nvidia_row(1, "Data Scientist")]
+        self.nvidia["United Kingdom"] = [nvidia_row(2, "Research Scientist, Robotics", places=("UK, Cambridge",))]
+        self.check(NV)
+        self.later(hours=3)
+        self.nvidia["United States"] = [
+            nvidia_row(3, "AI Factory Mechanical Engineer"),
+            nvidia_row(4, "Senior Software Engineer, Machine Learning"),
+            nvidia_row(5, "Hardware Engineer"),
+            nvidia_row(6, "AI Engineering Program Manager"),
+        ] + self.nvidia["United States"]
+        _, sent = self.check(NV)
+        self.assertEqual(sorted(self.state()["seen"]), ["nvidia:1", "nvidia:2", "nvidia:3", "nvidia:4"])
+        self.assertIn("<b>2 new NVIDIA roles</b>", sent[0])
+
+    def test_problems_with_the_feed_count_as_a_failed_check(self):
+        cases = {
+            "no results at all": lambda: self.nvidia.update({"United States": [], "United Kingdom": []}),
+            "unexpected shape": lambda: self.raw.update({"jobs.nvidia.com": "{}"}),
+            "not in the expected format": lambda: self.nvidia.update(
+                {"United States": [{"id": 1, "name": "Data Scientist"}], "United Kingdom": []}
+            ),
+        }
+        for problem, arrange in cases.items():
+            with self.subTest(problem):
+                self.setUp()
+                arrange()
+                code, sent = self.check(NV)
+                self.assertEqual((code, sent), (jobs.EXIT_SITE, []))
+                self.assertIn(problem, self.state()["companies"]["NVIDIA"]["last_error"])
+
+
+class AddingSearches(AlertCase):
+    def test_an_added_search_is_recorded_quietly_then_alerts(self):
+        self.apple["Data Scientist"] = [apple_row(1, "Data Scientist A")]
+        self.check([DS])
+        self.later(hours=3)
+        self.apple["Data Scientist"].insert(0, apple_row(2, "Data Scientist B"))
+        self.apple["Machine Learning"] = [apple_row(20 + n, f"Machine Learning {n}") for n in range(3)]
+        code, sent = self.check([DS, ML])
+        self.assertEqual((code, len(sent)), (0, 2))
+        self.assertIn("Data Scientist B", sent[0])
+        self.assertNotIn("Machine Learning", sent[0])
+        self.assertIn("Job alerts now watch more.", sent[1])
+        self.assertIn("Machine Learning (in the title)", sent[1])
+        self.assertIn("The 3 roles listed there right now are recorded", sent[1])
+        self.later(hours=3)
+        self.apple["Machine Learning"].insert(0, apple_row(30, "Machine Learning Lead"))
+        _, sent = self.check([DS, ML])
+        self.assertEqual(len(sent), 1)
+        self.assertIn("Machine Learning Lead", sent[0])
+
+    def test_a_new_company_that_fails_its_first_check_is_recorded_later(self):
+        self.apple["Data Scientist"] = [apple_row(1, "Data Scientist A")]
+        self.check([DS])
+        self.later(hours=3)
+        self.nvidia["United States"] = [nvidia_row(1, "Data Scientist")]
+        self.nvidia["United Kingdom"] = [nvidia_row(2, "Data Scientist UK")]
+        self.down.add("jobs.nvidia.com")
+        self.assertEqual(self.check([DS] + NV), (jobs.EXIT_SITE, []))
+        self.down.clear()
+        self.later(hours=3)
+        code, sent = self.check([DS] + NV)
+        self.assertEqual((code, len(sent)), (0, 1))
+        self.assertIn("Job alerts now watch more.", sent[0])
+        self.assertIn("NVIDIA", sent[0])
+        self.assertIn("The 2 roles listed", sent[0])
+
+    def test_state_written_by_the_first_version_is_carried_over(self):
+        old = {
+            "search_url": DS.url,
+            "seen": {"1": {"title": "Data Scientist A", "first_seen": "2026-12-19T15:00:00+00:00"}},
+            "started_at": "2026-12-16T15:00:00+00:00",
+            "last_message_at": "2026-12-19T15:00:00+00:00",
+            "last_success": "2026-12-20T03:00:00+00:00",
+            "consecutive_failures": 0,
+        }
+        self.state_file.write_text(json.dumps(old), encoding="utf-8")
+        self.apple["Data Scientist"] = [apple_row(2, "Data Scientist B"), apple_row(1, "Data Scientist A")]
+        code, sent = self.check([DS])
+        self.assertEqual((code, len(sent)), (0, 1))
+        self.assertIn("Data Scientist B", sent[0])
+        state = self.state()
+        self.assertEqual(state["searches"], [DS.key])
+        self.assertNotIn("search_url", state)
+        self.assertNotIn("last_success", state)
+        self.assertEqual(state["companies"]["Apple"]["consecutive_failures"], 0)
+
+
+class WhenASiteFails(AlertCase):
+    def start(self):
+        self.apple["Data Scientist"] = [apple_row(1, "Data Scientist A")]
+        self.nvidia["United States"] = [nvidia_row(1, "Data Scientist")]
+        self.nvidia["United Kingdom"] = [nvidia_row(2, "Data Scientist UK")]
+        self.check([DS] + NV)
+        self.later(hours=3)
+
+    def test_one_site_failing_does_not_hold_back_the_other(self):
+        self.start()
+        self.down.add("jobs.nvidia.com")
+        self.apple["Data Scientist"].insert(0, apple_row(2, "Data Scientist B"))
+        code, sent = self.check([DS] + NV)
+        self.assertEqual((code, len(sent)), (jobs.EXIT_SITE, 1))
+        self.assertIn("Data Scientist B", sent[0])
+        health = self.state()["companies"]
+        self.assertEqual(health["NVIDIA"]["consecutive_failures"], 1)
+        self.assertEqual(health["Apple"]["consecutive_failures"], 0)
+
+    def test_warning_after_enough_failures_then_a_daily_reminder_then_recovery(self):
+        self.start()
+        self.down.add("jobs.nvidia.com")
+        self.assertEqual(self.check([DS] + NV, failure_alert_after=2)[1], [])
+        self.later(hours=3)
+        _, sent = self.check([DS] + NV, failure_alert_after=2)
+        self.assertEqual(len(sent), 1)
+        self.assertIn("NVIDIA job alerts are not working.", sent[0])
+        self.assertIn("The last 2 checks", sent[0])
+        self.assertIn("HTTP 429", sent[0])
+        self.later(hours=3)
+        self.assertEqual(self.check([DS] + NV, failure_alert_after=2)[1], [], "no repeat within a day")
+        self.later(hours=22)
+        self.assertEqual(len(self.check([DS] + NV, failure_alert_after=2)[1]), 1, "reminder after a day")
+        self.down.clear()
+        self.later(hours=3)
+        code, sent = self.check([DS] + NV, failure_alert_after=2)
+        self.assertEqual(code, 0)
+        self.assertEqual(len(sent), 1)
+        self.assertIn("NVIDIA job alerts are working again.", sent[0])
+        self.assertEqual(self.state()["companies"]["NVIDIA"]["consecutive_failures"], 0)
+
+    def test_roles_posted_during_an_outage_are_alerted_afterwards(self):
+        self.start()
+        self.down.add("jobs.nvidia.com")
+        for _ in range(5):
+            self.check([DS] + NV)
+            self.later(days=1)
+        self.down.clear()
+        # Posted four days ago: outside a plain three-day look-back, but after the last good check.
+        self.nvidia["United States"].insert(0, nvidia_row(9, "Data Scientist, Outage", days_ago=4))
+        _, sent = self.check([DS] + NV)
+        self.assertTrue(any("Data Scientist, Outage" in text for text in sent))
+
+
+class WhenTelegramFails(AlertCase):
+    def test_a_failed_send_is_retried_on_the_next_check(self):
+        self.apple["Data Scientist"] = [apple_row(1, "Data Scientist A")]
+        self.check([DS])
+        self.later(hours=3)
+        self.apple["Data Scientist"].insert(0, apple_row(2, "Data Scientist B"))
+        self.sends_that_work = 0
+        self.assertEqual(self.check([DS]), (jobs.EXIT_NOTIFY, []))
+        self.assertNotIn("2", self.state()["seen"])
+        self.sends_that_work = None
+        code, sent = self.check([DS])
+        self.assertEqual((code, len(sent)), (0, 1))
+        self.assertIn("Data Scientist B", sent[0])
+
+    def test_a_failure_part_way_repeats_no_role(self):
+        self.apple["Data Scientist"] = [apple_row(1, "Data Scientist A")]
+        self.check([DS])
+        self.later(hours=3)
+        new = [apple_row(100 + n, f"Data Scientist, a fairly long team name {n}") for n in range(60)]
+        self.apple["Data Scientist"] = new + self.apple["Data Scientist"]
+        self.sends_that_work = 1
+        code, first = self.check([DS])
+        self.assertEqual((code, len(first)), (jobs.EXIT_NOTIFY, 1))
+        delivered = first[0].count("<a href")
+        self.assertTrue(0 < delivered < 60)
+        self.assertEqual(len(self.state()["seen"]), 1 + delivered)
+        self.sends_that_work = None
+        code, rest = self.check([DS])
+        self.assertEqual(code, 0)
+        self.assertEqual(sum(text.count("<a href") for text in rest), 60 - delivered)
+        for n in range(60):
+            title = f"a fairly long team name {n}<"
+            self.assertEqual(sum(text.count(title) for text in first + rest), 1, title)
+
+    def test_every_message_starts_with_a_header_and_fits_the_limit(self):
+        roles = [
+            {"id": str(n), "company": "Apple", "title": f"Role {n} " + "x" * 80, "team": "T", "posted": "Dec 20, 2026",
+             "locations": ["Cupertino"], "url": f"https://example.com/{n}"}
+            for n in range(70)
+        ]
+        batches = jobs.alert_batches(roles)
+        self.assertGreater(len(batches), 1)
+        self.assertTrue(batches[0][0].startswith("<b>70 new Apple roles</b>"))
+        self.assertTrue(all(len(text) <= jobs.TELEGRAM_MESSAGE_LIMIT for text, _ in batches))
+        self.assertEqual([role["id"] for _, announced in batches for role in announced], [str(n) for n in range(70)])
+        for text, announced in batches:
+            self.assertEqual(text.count("<a href"), len(announced))
+
+
+class ForgettingOldRoles(AlertCase):
+    def start(self, searches):
+        self.apple["Data Scientist"] = [apple_row(1, "Data Scientist A"), apple_row(2, "Data Scientist B")]
+        self.nvidia["United States"] = [nvidia_row(1, "Data Scientist")]
+        self.nvidia["United Kingdom"] = [nvidia_row(2, "Data Scientist UK")]
+        self.check(searches)
+        self.apple["Data Scientist"].pop()  # role 2 leaves the listing
+
+    def test_a_role_not_listed_for_a_long_time_is_forgotten(self):
+        self.start([DS])
+        self.later(days=30)
+        self.check([DS])
+        self.assertEqual(set(self.state()["seen"]), {"1", "2"})
+        self.later(days=jobs.FORGET_AFTER_DAYS)
+        self.check([DS])
+        seen = self.state()["seen"]
+        self.assertEqual(set(seen), {"1"})
+        self.assertEqual(seen["1"]["listed"], Clock.current.date().isoformat())
+        self.assertEqual(seen["1"]["first_seen"][:10], "2026-12-20", "a role still listed keeps its history")
+
+    def test_a_role_that_stays_listed_never_alerts_again(self):
+        self.start([DS])
+        for _ in range(8):
+            self.later(days=30)
+            self.assertFalse(any("New Apple role" in text for text in self.check([DS])[1]))
+        self.assertIn("1", self.state()["seen"])
+
+    def test_nothing_is_forgotten_while_a_site_cannot_be_read(self):
+        self.start([DS] + NV)
+        self.later(days=jobs.FORGET_AFTER_DAYS + 30)
+        self.down.add("jobs.nvidia.com")
+        self.check([DS] + NV)
+        self.assertEqual(set(self.state()["seen"]), {"1", "2", "nvidia:1", "nvidia:2"})
+
+    def test_entries_saved_before_this_feature_age_from_when_they_were_first_seen(self):
+        old = {
+            "started_at": "2026-06-01T00:00:00+00:00",
+            "last_message_at": "2026-12-20T00:00:00+00:00",
+            "searches": [DS.key],
+            "seen": {
+                "1": {"title": "Data Scientist A", "first_seen": "2026-06-01T00:00:00+00:00"},
+                "7": {"title": "Gone since the summer", "first_seen": "2026-06-01T00:00:00+00:00"},
+                "8": {"title": "Gone last week", "first_seen": "2026-12-01T00:00:00+00:00"},
+            },
+            "companies": {"Apple": {"last_success": "2026-12-20T03:00:00+00:00", "consecutive_failures": 0}},
+        }
+        self.state_file.write_text(json.dumps(old), encoding="utf-8")
+        self.apple["Data Scientist"] = [apple_row(1, "Data Scientist A")]
+        self.assertEqual(self.check([DS]), (0, []))
+        self.assertEqual(set(self.state()["seen"]), {"1", "8"})
+
+
+class Settings(unittest.TestCase):
+    TELEGRAM = {"TELEGRAM_BOT_TOKEN": "t", "TELEGRAM_CHAT_ID": "c"}
+
+    def from_env(self, **extra):
+        with mock.patch.dict(os.environ, dict(self.TELEGRAM, **extra), clear=True):
+            return jobs.Config.from_env()
+
+    def test_the_watched_searches_keep_the_keys_the_saved_state_knows(self):
+        # A changed key makes a search look newly added: its roles would be recorded
+        # again without alerts. Change these on purpose or not at all.
+        apple = "https://jobs.apple.com/en-us/search?search={}&sort=newest&location=united-states-USA+london-LND"
+        expected = [
+            apple.format("%22Data+Scientist%22"),
+            apple.format("%22Research+Scientist%22") + " | title=research scientist | recent_only=False",
+            apple.format("%22Machine+Learning%22") + " | title=machine learning | recent_only=True",
+            apple.format("AI") + " | title= | recent_only=True | words=ai,engineer",
+        ] + [
+            f"https://jobs.nvidia.com/careers?location={country}&sort_by=timestamp | {title_filter}"
+            for country in ("United+States", "United+Kingdom")
+            for title_filter in (
+                "title=data scientist | recent_only=True",
+                "title=research scientist | recent_only=True",
+                "title=machine learning | recent_only=True",
+                "title= | recent_only=True | words=ai,engineer",
+            )
+        ]
+        self.assertEqual([search.key for search in self.from_env().searches], expected)
+
+    def test_look_back_and_pauses_per_site(self):
+        apple, nvidia = jobs.SITES["jobs.apple.com"], jobs.SITES["jobs.nvidia.com"]
+        self.assertEqual((apple.recent_days, apple.pause), (7, 1.5))
+        self.assertEqual((nvidia.recent_days, nvidia.pause), (3, 3.0))
+
+    def test_missing_telegram_settings_stop_the_run(self):
+        with mock.patch.dict(os.environ, {}, clear=True), self.assertRaises(SystemExit) as stopped:
+            jobs.Config.from_env()
+        self.assertIn("TELEGRAM_BOT_TOKEN", str(stopped.exception))
+
+    def test_search_url_replaces_the_list_with_one_apple_search(self):
+        config = self.from_env(SEARCH_URL=DS.url)
+        self.assertEqual([search.key for search in config.searches], [DS.url])
+
+    def test_search_url_cannot_be_an_nvidia_address(self):
+        with self.assertRaises(SystemExit) as stopped:
+            self.from_env(SEARCH_URL=NVIDIA.format("United+States"))
+        self.assertIn("SEARCH_URL can only be an Apple search", str(stopped.exception))
+
+    def test_another_site_is_refused(self):
+        with self.assertRaises(SystemExit) as stopped:
+            self.from_env(SEARCH_URL="https://example.com/jobs?search=x")
+        self.assertIn("Only jobs.apple.com and jobs.nvidia.com", str(stopped.exception))
+
+    def test_labels(self):
+        self.assertEqual(DS.label, "Data Scientist")
+        self.assertEqual(ML.label, "Machine Learning (in the title)")
+        self.assertEqual(AI.label, "AI + Engineer (in the title)")
+        self.assertEqual(NV[0].label, "Data Scientist (in the title)")
+
+
+class Reply(io.BytesIO):
+    """A made-up answer from urlopen."""
+
+    def __init__(self, body, url, headers=None):
+        super().__init__(body)
+        self.url, self.headers = url, headers or {}
+
+    def geturl(self):
+        return self.url
+
+
+class Fetching(unittest.TestCase):
+    URL = "https://jobs.nvidia.com/api/pcsx/search?start=0"
+
+    def setUp(self):
+        self.sleeps, self.steps = [], []
+        jobs._rate_limit_waited[0] = 0
+        jobs._page_cache.clear()
+        jobs._last_request.clear()
+        for patcher in (
+            mock.patch.object(jobs.urllib.request, "urlopen", self.fake_open),
+            mock.patch.object(jobs.time, "sleep", self.sleeps.append),
+            mock.patch.object(jobs.log, "warning"),
+        ):
+            self.warning = patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def fake_open(self, request, timeout=None):
+        step = self.steps.pop(0)
+        if isinstance(step, Exception):
+            raise step
+        return step if isinstance(step, Reply) else Reply(step, self.URL)
+
+    def refused(self, code, retry_after=None):
+        headers = email.message.Message()
+        if retry_after is not None:
+            headers["Retry-After"] = retry_after
+        return urllib.error.HTTPError(self.URL, code, "refused", headers, None)
+
+    def get(self, steps):
+        """Returns True if the page was fetched, False if the script gave up."""
+        self.sleeps.clear()
+        self.steps[:] = steps
+        try:
+            return jobs.http_get(self.URL, "application/json") == "ok"
+        except jobs.CheckError:
+            return False
+
+    def test_waits_between_tries(self):
+        rate_limited, busy = self.refused(429), self.refused(503)
+        cases = [
+            ("no trouble", [b"ok"], True, []),
+            ("rate limited once", [rate_limited, b"ok"], True, [30]),
+            ("rate limited twice", [rate_limited, rate_limited, b"ok"], True, [30, 60]),
+            ("rate limited three times", [rate_limited] * 3, False, [30, 60]),
+            ("server error", [busy, busy, b"ok"], True, [5, 10]),
+            ("network trouble", [TimeoutError("slow"), b"ok"], True, [5]),
+            ("a longer wait the site asks for", [self.refused(429, "45"), b"ok"], True, [45]),
+            ("a shorter wait the site asks for", [self.refused(429, "2"), b"ok"], True, [30]),
+            ("a wait given as a date", [self.refused(429, "Mon, 21 Dec 2026 15:00:00 GMT"), b"ok"], True, [30]),
+        ]
+        for name, steps, fetched, sleeps in cases:
+            with self.subTest(name):
+                jobs._rate_limit_waited[0] = 0
+                self.assertEqual((self.get(steps), self.sleeps), (fetched, sleeps))
+                self.assertEqual(self.steps, [])
+
+    def test_gives_up_at_once_when_waiting_would_not_help(self):
+        cases = [
+            ("page not found", [self.refused(404), b"ok"], 0),
+            ("the site asks for longer than a run may wait", [self.refused(429, "3600"), b"ok"], 0),
+            ("the run's waiting allowance is nearly used up", [self.refused(429), b"ok"], 130),
+        ]
+        for name, steps, already_waited in cases:
+            with self.subTest(name):
+                jobs._rate_limit_waited[0] = already_waited
+                self.assertFalse(self.get(steps))
+                self.assertEqual((self.sleeps, len(self.steps)), ([], 1))
+
+    def test_rate_limit_waits_add_up_across_requests(self):
+        self.assertTrue(self.get([self.refused(429), self.refused(429), b"ok"]))
+        self.assertEqual(jobs._rate_limit_waited[0], 90)
+        self.assertTrue(self.get([self.refused(429), b"ok"]))
+        self.assertEqual(jobs._rate_limit_waited[0], 120)
+        self.assertFalse(self.get([self.refused(429), self.refused(429), b"ok"]), "30 s left, 60 s needed")
+
+    def test_every_retry_is_logged(self):
+        self.assertTrue(self.get([b"ok"]))
+        self.warning.assert_not_called()
+        self.assertTrue(self.get([self.refused(429), self.refused(429), b"ok"]))
+        lines = [call.args[0] % call.args[1:] for call in self.warning.call_args_list]
+        self.assertEqual(
+            lines,
+            [
+                "jobs.nvidia.com answered with HTTP 429; trying again in 30 s",
+                "jobs.nvidia.com answered with HTTP 429; trying again in 60 s",
+            ],
+        )
+
+    def test_compressed_pages_are_read(self):
+        packed = Reply(gzip.compress(b"ok"), self.URL, {"Content-Encoding": "gzip"})
+        self.assertTrue(self.get([packed]))
+
+    def test_a_redirect_to_another_page_is_a_failure(self):
+        self.steps[:] = [Reply(b"ok", "https://jobs.nvidia.com/maintenance")]
+        with self.assertRaises(jobs.CheckError) as failed:
+            jobs.http_get(self.URL)
+        self.assertIn("redirects to jobs.nvidia.com/maintenance", str(failed.exception))
+
+    def test_a_page_is_fetched_once_per_run_with_a_pause_between_requests(self):
+        other = "https://jobs.nvidia.com/api/pcsx/search?start=10"
+        self.steps[:] = [b"ok", Reply(b"more", other)]
+        with mock.patch.object(jobs.time, "monotonic", return_value=1000.0):
+            self.assertEqual(jobs.get_page(self.URL), "ok")
+            self.assertEqual(jobs.get_page(self.URL), "ok")
+            self.assertEqual(self.sleeps, [])
+            self.assertEqual(jobs.get_page(other), "more")
+        self.assertEqual(self.sleeps, [3.0])
+
+
+class Telegram(unittest.TestCase):
+    CONFIG = jobs.Config("SECRET-TOKEN", "CHAT", [], Path("unused"), "", 7, 3)
+
+    def test_a_rejected_message_is_not_retried_and_the_token_is_never_reported(self):
+        calls = []
+
+        def refuse(request, timeout=None):
+            calls.append(request.full_url)
+            raise urllib.error.HTTPError(request.full_url, 400, "Bad Request", None, io.BytesIO(b'{"description": "chat not found"}'))
+
+        with mock.patch.object(jobs.urllib.request, "urlopen", refuse), self.assertRaises(jobs.NotifyError) as failed:
+            jobs.send_telegram(self.CONFIG, "hello")
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(str(failed.exception), "HTTP 400 chat not found")
+
+    def test_network_trouble_is_retried_and_the_token_is_hidden(self):
+        def fail(request, timeout=None):
+            raise OSError(f"cannot reach {request.full_url}")
+
+        with mock.patch.object(jobs.urllib.request, "urlopen", fail), mock.patch.object(jobs.time, "sleep"):
+            with self.assertRaises(jobs.NotifyError) as failed:
+                jobs.send_telegram(self.CONFIG, "hello")
+        self.assertNotIn("SECRET-TOKEN", str(failed.exception))
+        self.assertIn("<token>", str(failed.exception))
+
+
+class OnLambda(unittest.TestCase):
+    def handle(self, event, code=0):
+        with mock.patch.object(jobs.Config, "from_env", return_value="config"), mock.patch.object(
+            jobs, "run", return_value=code
+        ) as run, mock.patch.object(jobs, "send_telegram") as send:
+            result = jobs.lambda_handler(event, None)
+        return result, run, send
+
+    def test_a_scheduled_check_reports_its_result(self):
+        result, run, _ = self.handle({})
+        self.assertEqual(result, {"exit_code": 0})
+        run.assert_called_once_with("config", dry_run=False)
+
+    def test_a_site_that_cannot_be_read_is_still_a_finished_run(self):
+        # run() counts these and warns on Telegram, so AWS need not raise an alarm too.
+        self.assertEqual(self.handle({}, code=jobs.EXIT_SITE)[0], {"exit_code": 1})
+
+    def test_problems_telegram_cannot_report_fail_the_run(self):
+        for code, problem in ((jobs.EXIT_STATE, "state"), (jobs.EXIT_NOTIFY, "Telegram")):
+            with self.subTest(problem):
+                with self.assertRaises(RuntimeError) as failed:
+                    self.handle({}, code=code)
+                self.assertIn(problem, str(failed.exception))
+
+    def test_a_no_send_check_never_raises(self):
+        result, run, _ = self.handle({"dry_run": True}, code=jobs.EXIT_STATE)
+        self.assertEqual(result, {"exit_code": 2})
+        run.assert_called_once_with("config", dry_run=True)
+
+    def test_a_test_message_sends_and_checks_nothing(self):
+        result, run, send = self.handle({"test_message": True})
+        self.assertEqual(result, {"sent": True})
+        run.assert_not_called()
+        send.assert_called_once()
+
+
+if __name__ == "__main__":
+    unittest.main()

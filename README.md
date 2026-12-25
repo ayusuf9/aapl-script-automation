@@ -61,7 +61,9 @@ aws/deploy.sh remove   # delete everything again
 
 It checks six times a day: 7 am, 10 am, 12 pm, 3 pm, 5 pm and 8 pm Pacific. To change that, edit the two marked lines in `aws/template.yaml` and run `aws/deploy.sh` again.
 
-The Telegram settings are read from `.env` on the first deploy only. If you were using cron, remove that line so you don't get every alert twice.
+The Telegram settings are read from `.env` on every deploy. If you were using cron, remove that line so you don't get every alert twice.
+
+Optional: add `ALARM_EMAIL=you@example.com` to `.env` and deploy. AWS then emails you if a run crashes, times out, cannot reach Telegram, or stops running for a day, which the script cannot tell you on Telegram itself. AWS sends a confirmation link first.
 
 ## Watch a different search
 
@@ -75,7 +77,7 @@ The searches are the `DEFAULT_SEARCHES` list near the top of `check_apple_jobs.p
 
 **NVIDIA:** its keyword search matches most jobs, so filter by title instead. Use `https://jobs.nvidia.com/careers?location=...&sort_by=timestamp` with `recent_only=True`. NVIDIA refuses requests that come too fast, so the script waits 3 seconds between pages.
 
-To watch a single search instead, set `SEARCH_URL=paste-the-address-here` in `.env`.
+To watch a single Apple search instead, set `SEARCH_URL=paste-the-address-here` in `.env`.
 
 When you add a search, the roles it already lists are recorded without alerts.
 
@@ -84,5 +86,7 @@ When you add a search, the roles it already lists are recorded without alerts.
 - After 7 quiet days you get a silent "still watching" note, so you know it's alive.
 - If several checks of a site fail in a row, it tells you, and tells you again when it recovers. A problem with one site does not hold back alerts from the other.
 - To alert a group, add the bot to it and use the group's chat ID, which starts with `-`.
+- A role is remembered until no search has listed it for 90 days. If it is posted again after that, you hear about it again.
 - The other settings are listed at the top of `check_apple_jobs.py`.
+- The tests need nothing installed and touch no network: `python3 -m unittest discover tests`.
 - Apple's website terms don't allow automated access. This script makes about 20 requests per check across both sites, so use it at your own risk. Apple's own saved-search email alerts are the official alternative.
