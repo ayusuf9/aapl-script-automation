@@ -5,6 +5,7 @@ Run them from the project folder:  python3 -m unittest discover tests
 
 import email.message
 import gzip
+import html
 import io
 import json
 import logging
@@ -43,6 +44,12 @@ AZ_DS = jobs.Search(AMAZON.format("data+scientist"), title="Data Scientist")
 AZ_AI = jobs.Search(AMAZON.format("AI+engineer"), title_words=("AI", "Engineer"))
 AZ_ML = jobs.Search(AMAZON.format("machine+learning"), title="Machine Learning", recent_only=True)
 AZ = [AZ_DS, AZ_AI, AZ_ML]
+MICROSOFT_AI = "https://microsoft.ai/careers/?q={}#join-the-team"
+US_UK = ("united-states", "united-kingdom")
+MS_DS = jobs.Search(MICROSOFT_AI.format("Data+Scientist"), title="Data Scientist", countries=US_UK)
+MS_ML = jobs.Search(MICROSOFT_AI.format("Machine+Learning"), title="Machine Learning", countries=US_UK)
+MS_AI = jobs.Search(MICROSOFT_AI.format("AI+Engineer"), title_words=("AI", "Engineer"), countries=US_UK)
+MS = [MS_DS, MS_ML, MS_AI]
 
 
 def setUpModule():
@@ -96,14 +103,51 @@ def amazon_row(position_id, title, days_ago=0, places=("San Francisco, Californi
     }
 
 
+def ms_row(position_id, title, places=("redmond-united-states",), discipline="engineering"):
+    return f"""<li data-job data-job-id="{position_id}"
+        data-title="{html.escape(title)}"
+        data-regions="{','.join(places)}"
+        data-discipline="{discipline}" class="row">
+        <div><h4><a href="https://microsoft.ai/careers/job/{position_id}/the-role/">{html.escape(title)}</a></h4>
+        <span><span title="Somewhere">Multiple locations<span>: somewhere</span></span></span></div>
+        <div><button type="button" disabled data-filter-tag="discipline">{discipline}</button></div>
+      </li>"""
+
+
+def ms_page(rows, count=None):
+    count = len(rows) if count is None else count
+    options = [
+        ("discipline", "all", "All"),
+        ("discipline", "engineering", "Engineering"),
+        ("discipline", "research-modeling", "Research &amp; Modeling"),
+        ("region", "all", "All"),
+        ("region", "redmond-united-states", "Redmond, United States"),
+        ("region", "london-united-kingdom", "London, United Kingdom"),
+        ("region", "zurich-switzerland", "Zurich, Switzerland"),
+    ]
+    filters = "".join(
+        f'<li><input type="radio" data-{kind}-filter value="{value}" data-title="{name}" checked="checked" /></li>'
+        for kind, value, name in options
+    )
+    half = len(rows) // 2 or len(rows)
+    return (
+        f'<html><a href="/">Home</a><block-careers><ul>{filters}</ul>'
+        f"<p data-results-counter>\n {count} jobs across all disciplines in all locations\n</p>"
+        f'<div data-jobs-list><section data-jobs-section="ai"><ul>{"".join(rows[:half])}</ul></section>'
+        f'<section data-jobs-section="health"><ul>{"".join(rows[half:])}</ul></section></div>'
+        '</block-careers><a href="/privacy">Privacy</a></html>'
+    )
+
+
 class AlertCase(unittest.TestCase):
-    """Runs the script against made-up Apple, NVIDIA and Amazon listings and a made-up Telegram."""
+    """Runs the script against made-up Apple, NVIDIA, Amazon and Microsoft AI listings and a made-up Telegram."""
 
     def setUp(self):
         Clock.current = NOW
         self.apple = {}  # search text -> rows, newest first
         self.nvidia = {}  # location -> rows, newest first
         self.amazon = {}  # search words -> rows, newest first
+        self.microsoft = []  # rows of the one careers page
         self.apple_page_size, self.nvidia_page_size, self.amazon_page_size = 20, 10, 100
         self.down = set()  # hosts that answer "too many requests"
         self.raw = {}  # host -> a page to return as it is
@@ -148,6 +192,10 @@ class AlertCase(unittest.TestCase):
             rows = self.amazon[words]
             size = min(int(query["result_limit"][0]), self.amazon_page_size)
             return json.dumps({"error": None, "hits": len(rows), "jobs": rows[offset : offset + size]})
+        if parts.netloc == "microsoft.ai":
+            self.assertEqual((url, accept), ("https://microsoft.ai/careers/", "text/html"))
+            self.requests.append(("microsoft.ai", 1))
+            return self.raw.get(parts.netloc) or ms_page(self.microsoft)
         self.assertEqual(parts.netloc, "jobs.apple.com")
         name, page = query["search"][0].strip('"'), int(query.get("page", ["1"])[0])
         self.requests.append((name, page))
@@ -510,7 +558,115 @@ class ReadingAmazon(AlertCase):
         self.assertEqual(jobs.amazon_locations({}), [])
 
 
+class ReadingMicrosoftAI(AlertCase):
+    def start(self):
+        self.microsoft = [ms_row(1, "Applied AI Engineer, Health"), ms_row(2, "Pre-Training")]
+        self.assertEqual(self.check(MS)[0], 0)
+        self.later(hours=3)
+
+    def test_title_filters_role_ids_and_the_alert(self):
+        self.start()
+        self.assertEqual(sorted(self.state()["seen"]), ["microsoft-ai:1"], "filters with no matches are fine")
+        self.microsoft += [
+            ms_row(10, "AI Engineering Manager"),
+            ms_row(11, "Software Engineer, Post Training"),
+            ms_row(12, "Data Scientist, R&D", ("london-united-kingdom", "zurich-switzerland"), "research-modeling"),
+        ]
+        code, sent = self.check(MS)
+        self.assertEqual((code, len(sent)), (0, 1))
+        self.assertEqual(
+            sent[0],
+            '<b>New Microsoft AI role</b>\n\n<a href="https://microsoft.ai/careers/job/12/the-role/">'
+            "Data Scientist, R&amp;D</a>\nResearch &amp; Modeling · London, United Kingdom; Zurich, Switzerland",
+        )
+        self.assertEqual(sorted(self.state()["seen"]), ["microsoft-ai:1", "microsoft-ai:12"])
+        self.later(hours=3)
+        self.assertEqual(self.check(MS), (0, []))
+
+    def test_only_roles_with_a_place_in_a_watched_country(self):
+        self.microsoft = [
+            ms_row(1, "Data Scientist", ("united-states",)),
+            ms_row(2, "Data Scientist", ("cambridge-united-kingdom",)),
+            ms_row(3, "Data Scientist", ("bangalore", "redmond-united-states")),
+            ms_row(4, "Data Scientist", ("bangalore",)),
+            ms_row(5, "Data Scientist", ("zurich-switzerland", "remote-emea")),
+            ms_row(6, "Data Scientist", ("disunited-states",)),
+        ]
+        self.check([MS_DS])
+        self.assertEqual(sorted(self.state()["seen"]), ["microsoft-ai:1", "microsoft-ai:2", "microsoft-ai:3"])
+
+    def test_no_country_filter_keeps_every_place(self):
+        self.microsoft = [ms_row(1, "Data Scientist", ("bangalore",))]
+        self.check([jobs.Search(MICROSOFT_AI.format("Data+Scientist"), title="Data Scientist")])
+        self.assertEqual(sorted(self.state()["seen"]), ["microsoft-ai:1"])
+
+    def test_a_role_two_searches_keep_is_one_alert_from_one_request(self):
+        self.start()
+        self.microsoft.append(ms_row(20, "Machine Learning Data Scientist"))
+        _, sent = self.check(MS)
+        self.assertEqual(self.requests, [("microsoft.ai", 1)])
+        self.assertEqual(len(sent), 1)
+        self.assertEqual(sent[0].count("<a href"), 1)
+
+    def test_missing_names_and_relative_links(self):
+        row = ms_row(1, "Data Scientist", ("austin-united-states",), "").replace("https://microsoft.ai", "")
+        (parsed,) = jobs.parse_microsoft_ai(ms_page([row]))
+        self.assertEqual(parsed["locations"], ["Austin United States"])
+        self.assertEqual(parsed["team"], "")
+        self.assertEqual(parsed["url"], "https://microsoft.ai/careers/job/1/the-role/")
+
+    def test_problems_with_the_page_count_as_a_failed_check(self):
+        row = ms_row(1, "Data Scientist")
+        cases = {
+            "no roles at all": "<html>Maintenance</html>",
+            "no longer says how many": ms_page([row]).replace("data-results-counter", ""),
+            "gives 2 as its role count, but 1 found": ms_page([row], count=2),
+            "(no id)": ms_page([ms_row("", "Data Scientist")]),
+            "(no title)": ms_page([ms_row(1, "")]),
+            "(no regions)": ms_page([ms_row(1, "Data Scientist", ())]),
+            "(no url)": ms_page([row.replace("href=", "data-href=")]),
+        }
+        for problem, page in cases.items():
+            with self.subTest(problem):
+                self.setUp()
+                self.raw["microsoft.ai"] = page
+                code, sent = self.check([MS_DS])
+                self.assertEqual((code, sent), (jobs.EXIT_SITE, []))
+                self.assertIn(problem, self.state()["companies"]["Microsoft AI"]["last_error"])
+
+    def test_failing_does_not_hold_back_the_others(self):
+        self.apple["Data Scientist"] = [apple_row(1, "Data Scientist A")]
+        self.microsoft = [ms_row(1, "Data Scientist")]
+        self.check([DS, MS_DS])
+        self.later(hours=3)
+        self.down.add("microsoft.ai")
+        self.apple["Data Scientist"].insert(0, apple_row(2, "Data Scientist B"))
+        code, sent = self.check([DS, MS_DS], failure_alert_after=1)
+        self.assertEqual((code, len(sent)), (jobs.EXIT_SITE, 2))
+        self.assertTrue(any("Microsoft AI job alerts are not working." in text for text in sent))
+        self.assertTrue(any("Data Scientist B" in text for text in sent))
+
+
 class AddingSearches(AlertCase):
+    def test_microsoft_ai_is_recorded_quietly_then_alerts(self):
+        self.apple["Data Scientist"] = [apple_row(1, "Data Scientist A")]
+        self.check([DS])
+        self.later(hours=3)
+        self.microsoft = [ms_row(1, "AI Engineer")]
+        code, sent = self.check([DS] + MS)
+        self.assertEqual((code, len(sent)), (0, 1))
+        self.assertIn("Job alerts now watch more.", sent[0])
+        self.assertIn(f'Microsoft AI: <a href="{jobs.esc(MS_DS.url)}">Data Scientist (in the title)</a>', sent[0])
+        self.assertIn("The 1 role listed there right now is recorded", sent[0])
+        self.assertEqual(sorted(self.state()["seen"]), ["1", "microsoft-ai:1"])
+        self.later(hours=3)
+        # This filter matched nothing when it was added, and still alerts now.
+        self.microsoft.append(ms_row(2, "Data Scientist, Models"))
+        code, sent = self.check([DS] + MS)
+        self.assertEqual((code, len(sent)), (0, 1))
+        self.assertIn("<b>New Microsoft AI role</b>", sent[0])
+        self.assertIn("Data Scientist, Models", sent[0])
+
     def test_amazon_is_recorded_quietly_then_alerts(self):
         self.apple["Data Scientist"] = [apple_row(1, "Data Scientist A")]
         self.nvidia["United States"] = [nvidia_row(1, "Data Scientist")]
@@ -811,6 +967,16 @@ class Settings(unittest.TestCase):
             amazon.format("AI+engineer") + " | title= | recent_only=False | words=ai,engineer",
             amazon.format("machine+learning") + " | title=machine learning | recent_only=True",
         ]
+        microsoft = " | countries=united-states,united-kingdom"
+        added += [
+            MICROSOFT_AI.format(words) + f" | {title_filter}" + microsoft
+            for words, title_filter in (
+                ("Data+Scientist", "title=data scientist | recent_only=False"),
+                ("Research+Scientist", "title=research scientist | recent_only=False"),
+                ("Machine+Learning", "title=machine learning | recent_only=False"),
+                ("AI+Engineer", "title= | recent_only=False | words=ai,engineer"),
+            )
+        ]
         self.assertEqual([search.key for search in self.from_env().searches], expected + added)
 
     def test_look_back_and_pauses_per_site(self):
@@ -819,6 +985,7 @@ class Settings(unittest.TestCase):
         self.assertEqual((nvidia.recent_days, nvidia.pause), (3, 3.0))
         amazon = jobs.SITES["atoz.amazon"]
         self.assertEqual((amazon.recent_days, amazon.max_recent_pages, amazon.pause), (14, 2, 2.5))
+        self.assertEqual(jobs.SITES["microsoft.ai"].pause, 10.0)
 
     def test_missing_telegram_settings_stop_the_run(self):
         with mock.patch.dict(os.environ, {}, clear=True), self.assertRaises(SystemExit) as stopped:
@@ -837,7 +1004,7 @@ class Settings(unittest.TestCase):
     def test_another_site_is_refused(self):
         with self.assertRaises(SystemExit) as stopped:
             self.from_env(SEARCH_URL="https://example.com/jobs?search=x")
-        self.assertIn("Only jobs.apple.com, jobs.nvidia.com, atoz.amazon searches", str(stopped.exception))
+        self.assertIn("Only jobs.apple.com, jobs.nvidia.com, atoz.amazon, microsoft.ai searches", str(stopped.exception))
 
     def test_search_url_cannot_be_an_amazon_address(self):
         with self.assertRaises(SystemExit) as stopped:
@@ -850,6 +1017,31 @@ class Settings(unittest.TestCase):
             self.from_env()
         self.assertIn('must have one of these in "loc=": CA, United States', str(stopped.exception))
         self.assertIn("loc=WA", str(stopped.exception))
+
+    def test_a_country_filter_alone_is_part_of_the_key(self):
+        page = "https://microsoft.ai/careers/"
+        self.assertEqual(jobs.Search(page).key, page)
+        self.assertNotEqual(jobs.Search(page, countries=US_UK).key, page)
+
+    def test_microsoft_ai_searches_the_script_would_misread_are_refused(self):
+        page = "https://microsoft.ai/careers/"
+        cases = {
+            "must be on": jobs.Search("https://microsoft.ai/careers/job/1/"),
+            "cannot set recent_only": jobs.Search(page, recent_only=True),
+            "selected_regions": jobs.Search(page + "?selected_regions=bangalore"),
+            "selected_discipline": jobs.Search(page + "?selected_discipline=design"),
+            "needs title=": jobs.Search(page + "?q=AI+Engineer"),
+            "Write the country": jobs.Search(page, countries=("United States",)),
+            "Only a Microsoft AI search": jobs.Search(DS.url, countries=US_UK),
+        }
+        for problem, search in cases.items():
+            with self.subTest(problem), mock.patch.object(jobs, "DEFAULT_SEARCHES", [search]):
+                with self.assertRaises(SystemExit) as stopped:
+                    self.from_env()
+                self.assertIn(problem, str(stopped.exception))
+        with self.assertRaises(SystemExit) as stopped:
+            self.from_env(SEARCH_URL=page)
+        self.assertIn("SEARCH_URL can only be an Apple search", str(stopped.exception))
 
     def test_labels(self):
         self.assertEqual(DS.label, "Data Scientist")

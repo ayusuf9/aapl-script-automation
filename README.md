@@ -1,6 +1,6 @@
-# Apple, NVIDIA and Amazon job alert
+# Apple, NVIDIA, Amazon and Microsoft AI job alert
 
-Get a Telegram message when a new role appears on Apple's, NVIDIA's or Amazon's careers site. Out of the box it watches roles in the US and UK (London only, for Apple; California only, for Amazon) whose title contains "Data Scientist", "Research Scientist", "Machine Learning", or both "AI" and "Engineer". For Apple, "Data Scientist" may also appear in the description. You can point it at other searches.
+Get a Telegram message when a new role appears on Apple's, NVIDIA's, Amazon's or Microsoft AI's careers site. Out of the box it watches roles in the US and UK (London only, for Apple; California only, for Amazon) whose title contains "Data Scientist", "Research Scientist", "Machine Learning", or both "AI" and "Engineer". For Apple, "Data Scientist" may also appear in the description. You can point it at other searches.
 
 It is one Python file with nothing to install. Run it from your own computer with cron, or on AWS so it works while your computer is off.
 
@@ -67,17 +67,20 @@ Optional: add `ALARM_EMAIL=you@example.com` to `.env` and deploy. AWS then email
 
 ## Watch a different search
 
-The searches are the `DEFAULT_SEARCHES` list near the top of `check_apple_jobs.py`. Edit it and deploy again. Each entry is one address copied from your browser, with three options:
+The searches are the `DEFAULT_SEARCHES` list near the top of `check_apple_jobs.py`. Edit it and deploy again. Each entry is one address copied from your browser, with these options:
 
 - `title="..."` keeps only roles with that text in the title.
 - `title_words=("AI", "Engineer")` keeps only roles whose title has every one of those as a whole word, in any order.
 - `recent_only=True` reads only the newest pages, back a few days from the previous check. The address must sort newest first.
+- `countries=("united-states", "united-kingdom")`, for Microsoft AI only, keeps roles with at least one location in one of those countries.
 
 **Apple:** run a search on [jobs.apple.com](https://jobs.apple.com/en-us/search). Its search also matches descriptions. A search over 200 results needs `recent_only=True` and `sort=newest`, or it is treated as an error.
 
 **NVIDIA:** its keyword search matches most jobs, so filter by title instead. Use `https://jobs.nvidia.com/careers?location=...&sort_by=timestamp` with `recent_only=True`. NVIDIA refuses requests that come too fast, so the script waits 3 seconds between pages.
 
 **Amazon:** search on [atoz.amazon](https://atoz.amazon/en-us/jobs/search) and copy the address. Its search is loose, so give every entry a title filter. The place in `loc=` must be listed in `AMAZON_PLACES` in the script (California to start with). A search over 200 results needs `recent_only=True`, which reads its newest 200. The results come from Amazon's older `amazon.jobs` site; if Amazon retires it, you get a "not working" warning.
+
+**Microsoft AI:** use `https://microsoft.ai/careers/?q=AI+Engineer#join-the-team` with a title filter and, if you like, `countries`. The `q=` part only sets what the link opens. The script reads the whole [careers page](https://microsoft.ai/careers/) once per check and applies your filters itself, so leave out the site's own location and discipline filters. A country matches every place whose name ends in it, such as `london-united-kingdom`, which leaves out broader places like "North America" and "Remote - EMEA". The page gives no posting dates, so these alerts have none and `recent_only=True` is refused.
 
 To watch a single Apple search instead, set `SEARCH_URL=paste-the-address-here` in `.env`.
 
@@ -91,4 +94,4 @@ When you add a search, the roles it already lists are recorded without alerts.
 - A role is remembered until no search has listed it for 90 days. If it is posted again after that, you hear about it again.
 - The other settings are listed at the top of `check_apple_jobs.py`.
 - The tests need nothing installed and touch no network: `python3 -m unittest discover tests`.
-- Apple's and Amazon's website terms don't allow automated access. This script makes about 25 requests per check across the three sites, so use it at your own risk. Apple's own saved-search email alerts are the official alternative.
+- Apple's and Amazon's website terms don't allow automated access. This script makes about 25 requests per check across the four sites, so use it at your own risk. Apple's own saved-search email alerts are the official alternative.

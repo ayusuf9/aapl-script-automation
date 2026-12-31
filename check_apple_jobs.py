@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Send a Telegram message when a new role appears on Apple's, NVIDIA's or Amazon's careers site.
+"""Send a Telegram message when a new role appears on Apple's, NVIDIA's, Amazon's or
+Microsoft AI's careers site.
 
 Each run reads the searches listed in DEFAULT_SEARCHES below, compares the roles
 they list with the ones recorded in the state file, and sends one Telegram message
@@ -44,6 +45,7 @@ from __future__ import annotations
 import argparse
 import gzip
 import html
+import html.parser
 import json
 import logging
 import os
@@ -71,6 +73,9 @@ class Search:
     # For a search too big to read in full: read only the roles posted in the last
     # few days before the previous check (see SITES). The address must sort by newest.
     recent_only: bool = False
+    # Microsoft AI only: keep roles with at least one location in one of these
+    # countries, written as its page writes them, e.g. ("united-states",). Empty keeps all.
+    countries: tuple = ()
 
     @property
     def host(self) -> str:
@@ -83,11 +88,13 @@ class Search:
     @property
     def key(self) -> str:
         """Identifies this search in the saved state."""
-        if not self.title and not self.title_words and not self.recent_only:
+        if not self.title and not self.title_words and not self.recent_only and not self.countries:
             return self.url
         key = f"{self.url} | title={self.title.lower()} | recent_only={self.recent_only}"
         if self.title_words:
             key += " | words=" + ",".join(word.lower() for word in self.title_words)
+        if self.countries:
+            key += " | countries=" + ",".join(self.countries)
         return key
 
     @property
@@ -127,6 +134,9 @@ SITES = {
     # (see fetch_amazon_search). Its posting dates do not follow that order closely, so
     # a recent_only search reads a fixed two pages and looks further back in days.
     "atoz.amazon": Site("Amazon", "", recent_days=14, max_recent_pages=2, pause=2.5),
+    # One page holds every role and gives no posting dates, so it is always read in
+    # full. The pause is the crawl delay its robots.txt asks for.
+    "microsoft.ai": Site("Microsoft AI", "", recent_days=0, max_recent_pages=1, pause=10.0),
 }
 
 _APPLE = "https://jobs.apple.com/en-us/search?search={}&sort=newest&location=united-states-USA+london-LND"
@@ -134,6 +144,7 @@ _APPLE = "https://jobs.apple.com/en-us/search?search={}&sort=newest&location=uni
 # postings in each country are read and the titles are matched here instead.
 _NVIDIA = "https://jobs.nvidia.com/careers?location={}&sort_by=timestamp"
 _AMAZON = "https://atoz.amazon/en-us/jobs/search?q={}&loc=CA%2C+United+States&distance=50"
+_MICROSOFT_AI = "https://microsoft.ai/careers/?q={}#join-the-team"
 DEFAULT_SEARCHES = [
     # "Data Scientist" anywhere in the listing.
     Search(_APPLE.format("%22Data+Scientist%22")),
@@ -160,6 +171,16 @@ DEFAULT_SEARCHES = [
     Search(_AMAZON.format("AI+engineer"), title_words=("AI", "Engineer")),
     # About 450 results, so only the newest are read.
     Search(_AMAZON.format("machine+learning"), title="Machine Learning", recent_only=True),
+] + [
+    # The "q=" in the address only makes the link open that search on the site. The
+    # titles are matched here, and a search may well match nothing for a while.
+    Search(_MICROSOFT_AI.format(words), countries=("united-states", "united-kingdom"), **title_filter)
+    for words, title_filter in (
+        ("Data+Scientist", {"title": "Data Scientist"}),
+        ("Research+Scientist", {"title": "Research Scientist"}),
+        ("Machine+Learning", {"title": "Machine Learning"}),
+        ("AI+Engineer", {"title_words": ("AI", "Engineer")}),
+    )
 ]
 MAX_RESULTS = 200  # a search read in full that grows past this is treated as broken, not walked
 FORGET_AFTER_DAYS = 90  # a seen role no search has listed for this long is dropped from the state
@@ -215,7 +236,7 @@ class Config:
                 raise SystemExit(f"A recent_only search must have {site.newest} in its address: {search.url}")
             if url and site.company != "Apple":
                 raise SystemExit(
-                    "SEARCH_URL can only be an Apple search. Add NVIDIA and Amazon searches to "
+                    "SEARCH_URL can only be an Apple search. Add NVIDIA, Amazon and Microsoft AI searches to "
                     "DEFAULT_SEARCHES in the script."
                 )
             if site.company == "NVIDIA" and not search.recent_only:
@@ -225,6 +246,13 @@ class Config:
                     amazon_api_url(search.url, 0)
                 except ValueError as error:
                     raise SystemExit(f"{error}: {search.url}")
+            if site.company == "Microsoft AI":
+                try:
+                    check_microsoft_ai_search(search)
+                except ValueError as error:
+                    raise SystemExit(f"{error}: {search.url}")
+            elif search.countries:
+                raise SystemExit(f"Only a Microsoft AI search can set countries: {search.url}")
         try:
             return cls(
                 token=os.environ["TELEGRAM_BOT_TOKEN"],
@@ -606,10 +634,137 @@ def fetch_amazon_search(search: Search, roles: dict[str, dict], alert: bool, sin
             return
 
 
+# Microsoft AI's careers page holds every role in its HTML. The search box and filters
+# only hide roles in the browser, so the page is read once and filtered here.
+MICROSOFT_AI_PAGE = "https://microsoft.ai/careers/"
+
+
+def check_microsoft_ai_search(search: Search) -> None:
+    """Raise ValueError for a Microsoft AI search this script would not read as written."""
+    parts = urllib.parse.urlsplit(search.url)
+    if parts.path.rstrip("/") != "/careers":
+        raise ValueError(f"A Microsoft AI search must be on {MICROSOFT_AI_PAGE}")
+    if search.recent_only:
+        raise ValueError("A Microsoft AI search cannot set recent_only, as its page gives no posting dates")
+    asked = urllib.parse.parse_qs(parts.query)
+    ignored = sorted(name for name in asked if name != "q")
+    if ignored:
+        raise ValueError(
+            f"This script does not apply {', '.join(ignored)} to a Microsoft AI search "
+            "(use countries= for places)"
+        )
+    if "q" in asked and not (search.title or search.title_words):
+        raise ValueError('A Microsoft AI search with "q=" needs title= or title_words=')
+    for country in search.countries:
+        if not re.fullmatch(r"[a-z0-9]+(-[a-z0-9]+)*", country):
+            raise ValueError(f'Write the country "{country}" the way Microsoft AI does, e.g. "united-states"')
+
+
+class MicrosoftAIPage(html.parser.HTMLParser):
+    """Collects the roles, the filter names and the role count from Microsoft AI's careers page."""
+
+    def __init__(self):
+        super().__init__()
+        self.rows: list[dict] = []
+        self.names: dict[tuple, str] = {}  # ("region" or "discipline", value) -> readable name
+        self.counter = ""
+        self._in_counter = False
+        self._row: dict | None = None
+
+    def handle_starttag(self, tag, attrs):
+        attrs = {name: (value or "").strip() for name, value in attrs}
+        for kind in ("region", "discipline"):
+            if f"data-{kind}-filter" in attrs:
+                self.names[(kind, attrs.get("value", ""))] = attrs.get("data-title", "")
+        if "data-results-counter" in attrs:
+            self._in_counter = True
+        if "data-job" in attrs:
+            self._row = {
+                "id": attrs.get("data-job-id", ""),
+                "title": " ".join(attrs.get("data-title", "").split()),
+                "regions": [place.strip() for place in attrs.get("data-regions", "").split(",") if place.strip()],
+                "discipline": attrs.get("data-discipline", ""),
+                "url": "",
+            }
+            self.rows.append(self._row)
+        elif tag == "a" and self._row is not None and not self._row["url"] and attrs.get("href"):
+            self._row["url"] = urllib.parse.urljoin(MICROSOFT_AI_PAGE, attrs["href"])
+
+    def handle_endtag(self, tag):
+        if tag == "p":
+            self._in_counter = False
+        elif tag == "li":
+            self._row = None
+
+    def handle_data(self, data):
+        if self._in_counter:
+            self.counter += data
+
+    def name(self, kind: str, value: str) -> str:
+        return self.names.get((kind, value)) or value.replace("-", " ").title()
+
+
+def parse_microsoft_ai(page: str) -> list[dict]:
+    """Return every role on Microsoft AI's careers page."""
+    parsed = MicrosoftAIPage()
+    try:
+        parsed.feed(page)
+        parsed.close()
+    except Exception as error:  # older Pythons raise on some broken markup
+        raise CheckError(f"Microsoft AI's careers page could not be read ({type(error).__name__}: {error})") from error
+    if not parsed.rows:
+        raise CheckError(
+            "Microsoft AI's careers page lists no roles at all (Microsoft AI may have changed its site)"
+        )
+    count = re.search(r"\d[\d,]*", parsed.counter)
+    if not count:
+        raise CheckError("Microsoft AI's careers page no longer says how many roles it lists")
+    total = int(count.group().replace(",", ""))
+    if total != len(parsed.rows):
+        raise CheckError(f"Microsoft AI's careers page gives {total} as its role count, but {len(parsed.rows)} found")
+    for row in parsed.rows:
+        missing = [name for name in ("id", "title", "regions", "url") if not row[name]]
+        if missing:
+            raise CheckError(f"a Microsoft AI result is not in the expected format (no {', '.join(missing)})")
+        row["locations"] = [parsed.name("region", place) for place in row["regions"]]
+        row["team"] = parsed.name("discipline", row["discipline"]) if row["discipline"] else ""
+    return parsed.rows
+
+
+def fetch_microsoft_ai_search(search: Search, roles: dict[str, dict], alert: bool, since: date | None) -> None:
+    """Add the roles on Microsoft AI's careers page that pass one search's filters to roles."""
+    for row in parse_microsoft_ai(get_page(MICROSOFT_AI_PAGE)):
+        # Places are written "london-united-kingdom" or just "united-states", so
+        # matching on the ending also covers a city added later.
+        if search.countries and not any(
+            place == country or place.endswith("-" + country)
+            for place in row["regions"]
+            for country in search.countries
+        ):
+            continue
+        if not search.keeps(row["title"]):
+            continue
+        key = f"microsoft-ai:{row['id']}"  # the prefix keeps these IDs apart from the others'
+        role = roles.get(key)
+        if role is None:
+            role = roles[key] = {
+                "id": key,
+                "company": "Microsoft AI",
+                "title": row["title"],
+                "team": row["team"],
+                "posted": "",  # the page gives no posting date
+                "locations": list(dict.fromkeys(row["locations"])),
+                "url": row["url"],
+                "alert": False,
+            }
+        role["alert"] = role["alert"] or alert
+
+
 FETCHERS = {
     "jobs.apple.com": fetch_apple_search,
     "jobs.nvidia.com": fetch_nvidia_search,
     "atoz.amazon": fetch_amazon_search,
+    "microsoft.ai": fetch_microsoft_ai_search,
 }
 
 
@@ -954,7 +1109,8 @@ def run(config: Config, dry_run: bool = False) -> int:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Send a Telegram message when a new role appears on Apple's or NVIDIA's careers site."
+        description="Send a Telegram message when a new role appears on Apple's, NVIDIA's, Amazon's "
+        "or Microsoft AI's careers site."
     )
     parser.add_argument("--dry-run", action="store_true", help="check, but send nothing and save nothing")
     args = parser.parse_args(argv)
