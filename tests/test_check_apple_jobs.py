@@ -50,6 +50,16 @@ MS_DS = jobs.Search(MICROSOFT_AI.format("Data+Scientist"), title="Data Scientist
 MS_ML = jobs.Search(MICROSOFT_AI.format("Machine+Learning"), title="Machine Learning", countries=US_UK)
 MS_AI = jobs.Search(MICROSOFT_AI.format("AI+Engineer"), title_words=("AI", "Engineer"), countries=US_UK)
 MS = [MS_DS, MS_ML, MS_AI]
+FOUNDATION = "https://openaifoundation.org/careers#open-roles"
+OF_DS = jobs.Search(FOUNDATION, title="Data Scientist", countries=US_UK)
+OF_ML = jobs.Search(FOUNDATION, title="Machine Learning", countries=US_UK)
+OF_AI = jobs.Search(FOUNDATION, title_words=("AI", "Engineer"), countries=US_UK)
+OF = [OF_DS, OF_ML, OF_AI]
+ANTHROPIC = "https://www.anthropic.com/careers/jobs"
+AN_DS = jobs.Search(ANTHROPIC, title="Data Scientist", countries=US_UK)
+AN_ML = jobs.Search(ANTHROPIC, title="Machine Learning", countries=US_UK)
+AN_AI = jobs.Search(ANTHROPIC, title_words=("AI", "Engineer"), countries=US_UK)
+AN = [AN_DS, AN_ML, AN_AI]
 
 
 def setUpModule():
@@ -139,8 +149,45 @@ def ms_page(rows, count=None):
     )
 
 
+def of_place(city="San Francisco", country="United States"):
+    return {"location": city, "address": {"postalAddress": {"addressCountry": country}} if country else None}
+
+
+def of_row(position_id, title, days_ago=0, places=(("San Francisco", "United States"),)):
+    day = Clock.current - timedelta(days=days_ago)
+    first, *others = [of_place(*place) for place in places]
+    return dict(
+        first,
+        id=str(position_id),
+        title=title,
+        department="AI Resilience",
+        team="Other team",
+        publishedAt=f"{day:%Y-%m-%d}T05:44:14.388+00:00",
+        isListed=True,
+        secondaryLocations=others,
+    )
+
+
+def an_row(position_id, title, place="San Francisco, CA", days_ago=0):
+    day = Clock.current - timedelta(days=days_ago)
+    return {
+        "id": position_id,
+        "title": title,
+        "location": {"name": place},
+        "first_published": f"{day:%Y-%m-%d}T15:21:40-05:00",
+        "updated_at": "2027-01-01T00:00:00-05:00",
+        "absolute_url": f"https://job-boards.greenhouse.io/anthropic/jobs/{position_id}",
+    }
+
+
+def an_feed(rows):
+    return json.dumps(
+        {"departments": [{"name": "Sales", "jobs": []}, {"name": "AI Research & Engineering", "jobs": rows}]}
+    )
+
+
 class AlertCase(unittest.TestCase):
-    """Runs the script against made-up Apple, NVIDIA, Amazon and Microsoft AI listings and a made-up Telegram."""
+    """Runs the script against made-up Apple, NVIDIA, Amazon, Microsoft AI, OpenAI Foundation and Anthropic listings and a made-up Telegram."""
 
     def setUp(self):
         Clock.current = NOW
@@ -148,6 +195,8 @@ class AlertCase(unittest.TestCase):
         self.nvidia = {}  # location -> rows, newest first
         self.amazon = {}  # search words -> rows, newest first
         self.microsoft = []  # rows of the one careers page
+        self.foundation = []  # rows of the one feed
+        self.anthropic = []  # rows of the one feed
         self.apple_page_size, self.nvidia_page_size, self.amazon_page_size = 20, 10, 100
         self.down = set()  # hosts that answer "too many requests"
         self.raw = {}  # host -> a page to return as it is
@@ -196,6 +245,14 @@ class AlertCase(unittest.TestCase):
             self.assertEqual((url, accept), ("https://microsoft.ai/careers/", "text/html"))
             self.requests.append(("microsoft.ai", 1))
             return self.raw.get(parts.netloc) or ms_page(self.microsoft)
+        if parts.netloc == "api.ashbyhq.com":
+            self.assertEqual((parts.path, accept), ("/posting-api/job-board/openai-foundation", "application/json"))
+            self.requests.append(("foundation", 1))
+            return self.raw.get(parts.netloc) or json.dumps({"jobs": self.foundation, "apiVersion": "1"})
+        if parts.netloc == "boards-api.greenhouse.io":
+            self.assertEqual((parts.path, accept), ("/v1/boards/anthropic/departments", "application/json"))
+            self.requests.append(("anthropic", 1))
+            return self.raw.get(parts.netloc) or an_feed(self.anthropic)
         self.assertEqual(parts.netloc, "jobs.apple.com")
         name, page = query["search"][0].strip('"'), int(query.get("page", ["1"])[0])
         self.requests.append((name, page))
@@ -647,7 +704,212 @@ class ReadingMicrosoftAI(AlertCase):
         self.assertTrue(any("Data Scientist B" in text for text in sent))
 
 
+class ReadingOpenAIFoundation(AlertCase):
+    def start(self):
+        self.foundation = [of_row(1, "AI Deployment Engineer"), of_row(2, "Accountant")]
+        self.assertEqual(self.check(OF)[0], 0)
+        self.later(hours=3)
+
+    def test_title_filters_role_ids_and_the_alert(self):
+        self.start()
+        self.assertEqual(sorted(self.state()["seen"]), ["openai-foundation:1"])
+        self.foundation += [
+            of_row(10, "Technical Program Officer, AI Emergency Preparedness"),
+            of_row(11, "Data Scientist, AI Resilience", days_ago=2),
+            dict(of_row(12, "Data Scientist, hidden"), isListed=False),
+        ]
+        code, sent = self.check(OF)
+        self.assertEqual((code, len(sent)), (0, 1))
+        self.assertEqual(
+            sent[0],
+            '<b>New OpenAI Foundation role</b>\n\n'
+            '<a href="https://openaifoundation.org/careers/data-scientist-ai-resilience-11">'
+            "Data Scientist, AI Resilience</a>\nAI Resilience · San Francisco\nPosted Dec 18, 2026",
+        )
+        self.later(hours=3)
+        self.assertEqual(self.check(OF), (0, []))
+
+    def test_country_filter(self):
+        self.foundation = [
+            of_row(1, "Data Scientist"),
+            of_row(2, "Data Scientist", places=(("Dublin", "Ireland"), ("London", "United Kingdom"))),
+            of_row(3, "Data Scientist", places=(("Remote", None),)),
+            of_row(4, "Data Scientist", places=(("Austin", "USA"),)),
+            of_row(5, "Data Scientist", places=(("Dublin", "Ireland"), ("Tokyo", "Japan"))),
+        ]
+        self.check([OF_DS])
+        self.assertEqual(sorted(self.state()["seen"]), [f"openai-foundation:{n}" for n in (1, 2, 3, 4)])
+
+    def test_a_role_two_searches_keep_is_one_alert_from_one_request(self):
+        self.start()
+        places = (("London", "United Kingdom"), ("Paris", "France"), ("London", "United Kingdom"))
+        self.foundation.append(of_row(20, "Machine Learning Data Scientist", places=places))
+        _, sent = self.check(OF)
+        self.assertEqual(self.requests, [("foundation", 1)])
+        self.assertEqual(len(sent), 1)
+        self.assertEqual(sent[0].count("<a href"), 1)
+        self.assertIn("AI Resilience · London, Paris\n", sent[0])
+
+    def test_problems_with_the_feed_count_as_a_failed_check(self):
+        row = of_row(1, "Data Scientist")
+        feed = lambda rows: json.dumps({"jobs": rows})  # noqa: E731
+        cases = {
+            "no roles at all": feed([]),
+            "unexpected shape": "{}",
+            "unexpected shape (TypeError": feed(None),
+            "not in the expected format (KeyError": feed([{"title": "Data Scientist"}]),
+            "not in the expected format (ValueError": feed([dict(row, publishedAt=None)]),
+            "not in the expected format (TypeError": feed(["Data Scientist"]),
+        }
+        for problem, page in cases.items():
+            with self.subTest(problem):
+                self.setUp()
+                self.raw["api.ashbyhq.com"] = page
+                code, sent = self.check([OF_DS])
+                self.assertEqual((code, sent), (jobs.EXIT_SITE, []))
+                self.assertIn(problem, self.state()["companies"]["OpenAI Foundation"]["last_error"])
+
+    def test_failing_does_not_hold_back_the_others(self):
+        self.apple["Data Scientist"] = [apple_row(1, "Data Scientist A")]
+        self.foundation = [of_row(1, "Data Scientist")]
+        self.check([DS, OF_DS])
+        self.later(hours=3)
+        self.down.add("api.ashbyhq.com")
+        self.apple["Data Scientist"].insert(0, apple_row(2, "Data Scientist B"))
+        code, sent = self.check([DS, OF_DS], failure_alert_after=1)
+        self.assertEqual((code, len(sent)), (jobs.EXIT_SITE, 2))
+        self.assertTrue(any("OpenAI Foundation job alerts are not working." in text for text in sent))
+        self.assertTrue(any("Data Scientist B" in text for text in sent))
+
+
+class ReadingAnthropic(AlertCase):
+    def start(self):
+        self.anthropic = [an_row(1, "Applied AI Engineer"), an_row(2, "Account Executive")]
+        self.assertEqual(self.check(AN)[0], 0)
+        self.later(hours=3)
+
+    def test_title_filters_role_ids_and_the_alert(self):
+        self.start()
+        self.assertEqual(sorted(self.state()["seen"]), ["anthropic:1"])
+        place = "New York City, NY; New York City, NY | Seattle, WA; San Francisco, CA"
+        self.anthropic += [an_row(10, "Research Engineer, Pretraining"), an_row(11, " Data  Scientist, Growth ", place, 4)]
+        code, sent = self.check(AN)
+        self.assertEqual((code, len(sent)), (0, 1))
+        self.assertEqual(
+            sent[0],
+            '<b>New Anthropic role</b>\n\n<a href="https://job-boards.greenhouse.io/anthropic/jobs/11">'
+            "Data Scientist, Growth</a>\n"
+            "AI Research &amp; Engineering · New York City, NY; Seattle, WA; San Francisco, CA\n"
+            "Posted Dec 16, 2026",
+        )
+        self.later(hours=3)
+        self.assertEqual(self.check(AN), (0, []))
+
+    def test_country_of_each_kind_of_place(self):
+        cases = {
+            "San Francisco, CA": "united-states",
+            "Washington, DC": "united-states",
+            "Lubbock, Texas": "united-states",
+            "Remote-Friendly (Travel Required), United States": "united-states",
+            "San Francisco, CA, New York City, NY": "united-states",
+            "London, UK": "united-kingdom",
+            "London, United Kingdom": "united-kingdom",
+            "Dublin, IE": "ie",
+            "Ontario, CAN": "can",
+            "Singapore": "singapore",
+            "Remote-Friendly (Travel-Required)": "",
+            "": "",
+        }
+        for place, country in cases.items():
+            with self.subTest(place):
+                self.assertEqual(jobs.anthropic_country(place), country)
+
+    def test_country_filter(self):
+        places = ["London, UK", "Paris, France | Seattle, WA", "Remote-Friendly", "Paris, France",
+                  "Remote-Friendly | Tokyo, Japan"]
+        self.anthropic = [an_row(n, "Data Scientist", place) for n, place in enumerate(places, 1)]
+        self.check([AN_DS])
+        self.assertEqual(sorted(self.state()["seen"]), ["anthropic:1", "anthropic:2", "anthropic:3"])
+
+    def test_a_role_two_searches_keep_is_one_alert_from_one_request(self):
+        self.start()
+        self.anthropic.append(an_row(20, "Machine Learning Data Scientist"))
+        _, sent = self.check(AN)
+        self.assertEqual(self.requests, [("anthropic", 1)])
+        self.assertEqual(len(sent), 1)
+        self.assertEqual(sent[0].count("<a href"), 1)
+
+    def test_a_role_without_department_or_date(self):
+        self.start()
+        row = dict(an_row(5, "Data Scientist"), first_published=None)
+        self.raw["boards-api.greenhouse.io"] = json.dumps({"departments": [{"name": "No Department", "jobs": [row]}]})
+        _, sent = self.check(AN)
+        self.assertTrue(sent[0].endswith("</a>\nSan Francisco, CA"))
+
+    def test_problems_with_the_feed_count_as_a_failed_check(self):
+        row = an_row(1, "Data Scientist")
+        cases = {
+            "no roles at all": an_feed([]),
+            "unexpected shape": "{}",
+            "unexpected shape (TypeError": an_feed(None),
+            "not in the expected format (KeyError": an_feed([{"title": "Data Scientist"}]),
+            "not in the expected format (ValueError": an_feed([dict(row, first_published="yesterday")]),
+            "not in the expected format (TypeError": an_feed(["Data Scientist"]),
+        }
+        for problem, page in cases.items():
+            with self.subTest(problem):
+                self.setUp()
+                self.raw["boards-api.greenhouse.io"] = page
+                code, sent = self.check([AN_DS])
+                self.assertEqual((code, sent), (jobs.EXIT_SITE, []))
+                self.assertIn(problem, self.state()["companies"]["Anthropic"]["last_error"])
+
+    def test_failing_does_not_hold_back_the_others(self):
+        self.apple["Data Scientist"] = [apple_row(1, "Data Scientist A")]
+        self.anthropic = [an_row(1, "Data Scientist")]
+        self.check([DS, AN_DS])
+        self.later(hours=3)
+        self.down.add("boards-api.greenhouse.io")
+        self.apple["Data Scientist"].insert(0, apple_row(2, "Data Scientist B"))
+        code, sent = self.check([DS, AN_DS], failure_alert_after=1)
+        self.assertEqual((code, len(sent)), (jobs.EXIT_SITE, 2))
+        self.assertTrue(any("Anthropic job alerts are not working." in text for text in sent))
+        self.assertTrue(any("Data Scientist B" in text for text in sent))
+
+
 class AddingSearches(AlertCase):
+    def test_anthropic_is_recorded_quietly_then_alerts(self):
+        self.apple["Data Scientist"] = [apple_row(1, "Data Scientist A")]
+        self.check([DS])
+        self.later(hours=3)
+        self.anthropic = [an_row(1, "AI Engineer")]
+        code, sent = self.check([DS] + AN)
+        self.assertEqual((code, len(sent)), (0, 1))
+        self.assertIn("Job alerts now watch more.", sent[0])
+        self.assertIn(f'Anthropic: <a href="{ANTHROPIC}">Data Scientist (in the title)</a>', sent[0])
+        self.assertEqual(sorted(self.state()["seen"]), ["1", "anthropic:1"])
+        self.later(hours=3)
+        self.anthropic.append(an_row(2, "Data Scientist, Models"))
+        code, sent = self.check([DS] + AN)
+        self.assertEqual((code, len(sent)), (0, 1))
+        self.assertIn("<b>New Anthropic role</b>", sent[0])
+
+    def test_openai_foundation_is_recorded_quietly_then_alerts(self):
+        self.apple["Data Scientist"] = [apple_row(1, "Data Scientist A")]
+        self.check([DS])
+        self.later(hours=3)
+        self.foundation = [of_row(1, "AI Engineer")]
+        code, sent = self.check([DS] + OF)
+        self.assertEqual((code, len(sent)), (0, 1))
+        self.assertIn("Job alerts now watch more.", sent[0])
+        self.assertIn(f'OpenAI Foundation: <a href="{FOUNDATION}">Data Scientist (in the title)</a>', sent[0])
+        self.assertEqual(sorted(self.state()["seen"]), ["1", "openai-foundation:1"])
+        self.later(hours=3)
+        self.foundation.append(of_row(2, "Data Scientist, Models"))
+        code, sent = self.check([DS] + OF)
+        self.assertEqual((code, len(sent)), (0, 1))
+        self.assertIn("<b>New OpenAI Foundation role</b>", sent[0])
+
     def test_microsoft_ai_is_recorded_quietly_then_alerts(self):
         self.apple["Data Scientist"] = [apple_row(1, "Data Scientist A")]
         self.check([DS])
@@ -977,6 +1239,16 @@ class Settings(unittest.TestCase):
                 ("AI+Engineer", "title= | recent_only=False | words=ai,engineer"),
             )
         ]
+        added += [
+            f"{page} | {title_filter} | recent_only=False{words}{microsoft}"
+            for page in (FOUNDATION, ANTHROPIC)
+            for title_filter, words in (
+                ("title=data scientist", ""),
+                ("title=research scientist", ""),
+                ("title=machine learning", ""),
+                ("title=", " | words=ai,engineer"),
+            )
+        ]
         self.assertEqual([search.key for search in self.from_env().searches], expected + added)
 
     def test_look_back_and_pauses_per_site(self):
@@ -1004,7 +1276,7 @@ class Settings(unittest.TestCase):
     def test_another_site_is_refused(self):
         with self.assertRaises(SystemExit) as stopped:
             self.from_env(SEARCH_URL="https://example.com/jobs?search=x")
-        self.assertIn("Only jobs.apple.com, jobs.nvidia.com, atoz.amazon, microsoft.ai searches", str(stopped.exception))
+        self.assertIn("Only jobs.apple.com, jobs.nvidia.com, atoz.amazon, microsoft.ai, openaifoundation.org, www.anthropic.com searches", str(stopped.exception))
 
     def test_search_url_cannot_be_an_amazon_address(self):
         with self.assertRaises(SystemExit) as stopped:
@@ -1032,7 +1304,7 @@ class Settings(unittest.TestCase):
             "selected_discipline": jobs.Search(page + "?selected_discipline=design"),
             "needs title=": jobs.Search(page + "?q=AI+Engineer"),
             "Write the country": jobs.Search(page, countries=("United States",)),
-            "Only a Microsoft AI search": jobs.Search(DS.url, countries=US_UK),
+            "Only a Microsoft AI, OpenAI Foundation or Anthropic search": jobs.Search(DS.url, countries=US_UK),
         }
         for problem, search in cases.items():
             with self.subTest(problem), mock.patch.object(jobs, "DEFAULT_SEARCHES", [search]):
@@ -1042,6 +1314,23 @@ class Settings(unittest.TestCase):
         with self.assertRaises(SystemExit) as stopped:
             self.from_env(SEARCH_URL=page)
         self.assertIn("SEARCH_URL can only be an Apple search", str(stopped.exception))
+
+    def test_feed_searches_the_script_would_misread_are_refused(self):
+        cases = [
+            ("must be https://openaifoundation.org/careers", jobs.Search("https://openaifoundation.org/about")),
+            ("must be https://openaifoundation.org/careers", jobs.Search(FOUNDATION.replace("#", "?q=AI#"))),
+            ("cannot set recent_only", jobs.Search(FOUNDATION, recent_only=True)),
+            ("Write the country", jobs.Search(FOUNDATION, countries=("United States",))),
+            ("An Anthropic search must be", jobs.Search("https://www.anthropic.com/careers")),
+            ("An Anthropic search must be", jobs.Search(ANTHROPIC + "?team=research")),
+            ("An Anthropic search cannot set recent_only", jobs.Search(ANTHROPIC, recent_only=True)),
+            ("can only use these countries", jobs.Search(ANTHROPIC, countries=("ireland",))),
+        ]
+        for problem, search in cases:
+            with self.subTest(problem), mock.patch.object(jobs, "DEFAULT_SEARCHES", [search]):
+                with self.assertRaises(SystemExit) as stopped:
+                    self.from_env()
+                self.assertIn(problem, str(stopped.exception))
 
     def test_labels(self):
         self.assertEqual(DS.label, "Data Scientist")

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""Send a Telegram message when a new role appears on Apple's, NVIDIA's, Amazon's or
-Microsoft AI's careers site.
+"""Send a Telegram message when a new role appears on Apple's, NVIDIA's, Amazon's,
+Microsoft AI's, the OpenAI Foundation's or Anthropic's careers site.
 
 Each run reads the searches listed in DEFAULT_SEARCHES below, compares the roles
 they list with the ones recorded in the state file, and sends one Telegram message
@@ -73,8 +73,8 @@ class Search:
     # For a search too big to read in full: read only the roles posted in the last
     # few days before the previous check (see SITES). The address must sort by newest.
     recent_only: bool = False
-    # Microsoft AI only: keep roles with at least one location in one of these
-    # countries, written as its page writes them, e.g. ("united-states",). Empty keeps all.
+    # Microsoft AI, OpenAI Foundation and Anthropic only: keep roles with at least one location in
+    # one of these countries, written like ("united-states",). Empty keeps all.
     countries: tuple = ()
 
     @property
@@ -137,6 +137,10 @@ SITES = {
     # One page holds every role and gives no posting dates, so it is always read in
     # full. The pause is the crawl delay its robots.txt asks for.
     "microsoft.ai": Site("Microsoft AI", "", recent_days=0, max_recent_pages=1, pause=10.0),
+    # A short list that arrives whole in one request, so it is always read in full.
+    "openaifoundation.org": Site("OpenAI Foundation", "", recent_days=0, max_recent_pages=1, pause=2.0),
+    # Several hundred roles, but still one request for all of them.
+    "www.anthropic.com": Site("Anthropic", "", recent_days=0, max_recent_pages=1, pause=2.0),
 }
 
 _APPLE = "https://jobs.apple.com/en-us/search?search={}&sort=newest&location=united-states-USA+london-LND"
@@ -180,6 +184,15 @@ DEFAULT_SEARCHES = [
         ("Research+Scientist", {"title": "Research Scientist"}),
         ("Machine+Learning", {"title": "Machine Learning"}),
         ("AI+Engineer", {"title_words": ("AI", "Engineer")}),
+    )
+] + [
+    Search(page, countries=("united-states", "united-kingdom"), **title_filter)
+    for page in ("https://openaifoundation.org/careers#open-roles", "https://www.anthropic.com/careers/jobs")
+    for title_filter in (
+        {"title": "Data Scientist"},
+        {"title": "Research Scientist"},
+        {"title": "Machine Learning"},
+        {"title_words": ("AI", "Engineer")},
     )
 ]
 MAX_RESULTS = 200  # a search read in full that grows past this is treated as broken, not walked
@@ -236,7 +249,7 @@ class Config:
                 raise SystemExit(f"A recent_only search must have {site.newest} in its address: {search.url}")
             if url and site.company != "Apple":
                 raise SystemExit(
-                    "SEARCH_URL can only be an Apple search. Add NVIDIA, Amazon and Microsoft AI searches to "
+                    "SEARCH_URL can only be an Apple search. Add NVIDIA, Amazon, Microsoft AI, OpenAI Foundation and Anthropic searches to "
                     "DEFAULT_SEARCHES in the script."
                 )
             if site.company == "NVIDIA" and not search.recent_only:
@@ -251,8 +264,20 @@ class Config:
                     check_microsoft_ai_search(search)
                 except ValueError as error:
                     raise SystemExit(f"{error}: {search.url}")
+            elif site.company == "OpenAI Foundation":
+                try:
+                    check_openai_foundation_search(search)
+                except ValueError as error:
+                    raise SystemExit(f"{error}: {search.url}")
+            elif site.company == "Anthropic":
+                try:
+                    check_anthropic_search(search)
+                except ValueError as error:
+                    raise SystemExit(f"{error}: {search.url}")
             elif search.countries:
-                raise SystemExit(f"Only a Microsoft AI search can set countries: {search.url}")
+                raise SystemExit(
+                    f"Only a Microsoft AI, OpenAI Foundation or Anthropic search can set countries: {search.url}"
+                )
         try:
             return cls(
                 token=os.environ["TELEGRAM_BOT_TOKEN"],
@@ -639,6 +664,12 @@ def fetch_amazon_search(search: Search, roles: dict[str, dict], alert: bool, sin
 MICROSOFT_AI_PAGE = "https://microsoft.ai/careers/"
 
 
+def check_countries(search: Search) -> None:
+    for country in search.countries:
+        if not re.fullmatch(r"[a-z0-9]+(-[a-z0-9]+)*", country):
+            raise ValueError(f'Write the country "{country}" in lowercase with hyphens, e.g. "united-states"')
+
+
 def check_microsoft_ai_search(search: Search) -> None:
     """Raise ValueError for a Microsoft AI search this script would not read as written."""
     parts = urllib.parse.urlsplit(search.url)
@@ -655,9 +686,7 @@ def check_microsoft_ai_search(search: Search) -> None:
         )
     if "q" in asked and not (search.title or search.title_words):
         raise ValueError('A Microsoft AI search with "q=" needs title= or title_words=')
-    for country in search.countries:
-        if not re.fullmatch(r"[a-z0-9]+(-[a-z0-9]+)*", country):
-            raise ValueError(f'Write the country "{country}" the way Microsoft AI does, e.g. "united-states"')
+    check_countries(search)
 
 
 class MicrosoftAIPage(html.parser.HTMLParser):
@@ -760,11 +789,225 @@ def fetch_microsoft_ai_search(search: Search, roles: dict[str, dict], alert: boo
         role["alert"] = role["alert"] or alert
 
 
+# The OpenAI Foundation's careers page is filled from Ashby, whose public feed gives the
+# same roles as JSON, with the posting dates and countries the page leaves out.
+OPENAI_FOUNDATION_PAGE = "https://openaifoundation.org/careers"
+OPENAI_FOUNDATION_FEED = "https://api.ashbyhq.com/posting-api/job-board/openai-foundation"
+COUNTRY_ALIASES = {
+    "us": "united-states",
+    "usa": "united-states",
+    "united-states-of-america": "united-states",
+    "uk": "united-kingdom",
+    "gb": "united-kingdom",
+}
+
+
+def slug(text: object) -> str:
+    """'United States' -> 'united-states'."""
+    return re.sub(r"[^a-z0-9]+", "-", str(text or "").lower()).strip("-")
+
+
+def check_openai_foundation_search(search: Search) -> None:
+    """Raise ValueError for an OpenAI Foundation search this script would not read as written."""
+    parts = urllib.parse.urlsplit(search.url)
+    if parts.path.rstrip("/") != "/careers" or parts.query:
+        raise ValueError(f"An OpenAI Foundation search must be {OPENAI_FOUNDATION_PAGE} with nothing after a '?'")
+    if search.recent_only:
+        raise ValueError("An OpenAI Foundation search cannot set recent_only, as its list is always read in full")
+    check_countries(search)
+
+
+def ashby_country(place: dict) -> str:
+    address = place.get("address") or {}
+    country = slug((address.get("postalAddress") or address).get("addressCountry"))
+    return COUNTRY_ALIASES.get(country, country)
+
+
+def fetch_openai_foundation_search(
+    search: Search, roles: dict[str, dict], alert: bool, since: date | None
+) -> None:
+    """Add the OpenAI Foundation roles that pass one search's filters to roles."""
+    page = get_page(OPENAI_FOUNDATION_FEED, "application/json", SITES[search.host].pause)
+    try:
+        rows = json.loads(page)["jobs"]
+        if not isinstance(rows, list):
+            raise TypeError("the results are not a list")
+    except (ValueError, KeyError, TypeError) as error:
+        raise CheckError(
+            f"the OpenAI Foundation's results data has an unexpected shape ({type(error).__name__}: {error})"
+        ) from error
+    if not rows:
+        raise CheckError("the OpenAI Foundation's job feed lists no roles at all")
+    for row in rows:
+        try:
+            position_id, title = str(row["id"] or "").strip(), " ".join(str(row["title"] or "").split())
+            if not position_id or not title:
+                raise KeyError("empty ID or title")
+            # Only the day is read: Python 3.9 cannot parse every ISO timestamp.
+            stamp = str(row["publishedAt"])
+            if not re.match(r"\d{4}-\d{2}-\d{2}", stamp):
+                raise ValueError(f"unexpected posting date {stamp!r}")
+            posted = datetime.strptime(stamp[:10], "%Y-%m-%d").date()
+            places = [row] + list(row.get("secondaryLocations") or [])
+            names = list(dict.fromkeys(str(place.get("location") or "").strip() for place in places))
+            countries = {ashby_country(place) for place in places} - {""}
+            team = str(row.get("department") or row.get("team") or "")
+        except (KeyError, TypeError, ValueError, AttributeError) as error:
+            raise CheckError(
+                f"an OpenAI Foundation result is not in the expected format ({type(error).__name__}: {error})"
+            ) from error
+        if row.get("isListed") is False or not search.keeps(title):
+            continue
+        # A role that names no country, as a remote one may, is kept so it is not missed.
+        if search.countries and countries and not countries & set(search.countries):
+            continue
+        key = f"openai-foundation:{position_id}"  # the prefix keeps these IDs apart from the others'
+        role = roles.get(key)
+        if role is None:
+            # The site finds a role by the ID at the end, whatever words come before it.
+            link = "-".join(part for part in (slug(title), urllib.parse.quote(position_id)) if part)
+            role = roles[key] = {
+                "id": key,
+                "company": "OpenAI Foundation",
+                "title": title,
+                "team": team,
+                "posted": posted.strftime(POSTED_FORMAT),
+                "locations": [name for name in names if name],
+                "url": f"{OPENAI_FOUNDATION_PAGE}/{link}",
+                "alert": False,
+            }
+        role["alert"] = role["alert"] or alert
+
+
+# Anthropic's jobs page links to postings on Greenhouse. Its public feed of departments
+# gives every role, grouped by department, in one request.
+ANTHROPIC_PAGE = "https://www.anthropic.com/careers/jobs"
+ANTHROPIC_FEED = "https://boards-api.greenhouse.io/v1/boards/anthropic/departments"
+ANTHROPIC_COUNTRIES = ("united-states", "united-kingdom")  # the ones anthropic_country can pick out
+US_STATES = set(
+    "al ak az ar ca co ct de dc fl ga hi id il in ia ks ky la me md ma mi mn ms mo mt ne nv nh nj nm ny "
+    "nc nd oh ok or pa ri sc sd tn tx ut vt va wa wv wi wy".split()
+) | {
+    slug(name)
+    for name in (
+        "Alabama|Alaska|Arizona|Arkansas|California|Colorado|Connecticut|Delaware|Florida|Georgia|Hawaii|"
+        "Idaho|Illinois|Indiana|Iowa|Kansas|Kentucky|Louisiana|Maine|Maryland|Massachusetts|Michigan|"
+        "Minnesota|Mississippi|Missouri|Montana|Nebraska|Nevada|New Hampshire|New Jersey|New Mexico|"
+        "New York|North Carolina|North Dakota|Ohio|Oklahoma|Oregon|Pennsylvania|Rhode Island|"
+        "South Carolina|South Dakota|Tennessee|Texas|Utah|Vermont|Virginia|Washington|"
+        "West Virginia|Wisconsin|Wyoming|Washington DC|D.C."
+    ).split("|")
+}
+UK_NAMES = {"united-kingdom", "uk", "gb", "great-britain", "england", "scotland", "wales", "northern-ireland"}
+# Places that may be written with no state or country after them.
+ANTHROPIC_BARE_PLACES = {
+    "san-francisco": "united-states",
+    "new-york": "united-states",
+    "new-york-city": "united-states",
+    "seattle": "united-states",
+    "london": "united-kingdom",
+    **{name: name for name in ("singapore", "canada", "australia", "japan", "ireland", "india", "germany")},
+}
+
+
+def check_anthropic_search(search: Search) -> None:
+    """Raise ValueError for an Anthropic search this script would not read as written."""
+    parts = urllib.parse.urlsplit(search.url)
+    if parts.path.rstrip("/") != "/careers/jobs" or parts.query:
+        raise ValueError(f"An Anthropic search must be {ANTHROPIC_PAGE} with nothing after a '?'")
+    if search.recent_only:
+        raise ValueError("An Anthropic search cannot set recent_only, as its list is always read in full")
+    check_countries(search)
+    if set(search.countries) - set(ANTHROPIC_COUNTRIES):
+        raise ValueError(f"An Anthropic search can only use these countries: {', '.join(ANTHROPIC_COUNTRIES)}")
+
+
+def anthropic_locations(text: str) -> list[str]:
+    """Split 'San Francisco, CA | New York City, NY; San Francisco, CA' into its places, each once."""
+    places = (" ".join(place.split()) for place in re.split(r"[|;]", text))
+    return list(dict.fromkeys(place for place in places if place))
+
+
+def anthropic_country(place: str) -> str:
+    """The country one of Anthropic's free-text places is in, or '' when it cannot be told."""
+    parts = [slug(part) for part in place.split(",") if slug(part)]
+    if not parts:
+        return ""
+    last = COUNTRY_ALIASES.get(parts[-1], parts[-1])
+    if last == "united-states":
+        return last
+    if last in UK_NAMES:
+        return "united-kingdom"
+    if len(parts) == 1:
+        return ANTHROPIC_BARE_PLACES.get(last, "")
+    return "united-states" if last in US_STATES else last
+
+
+def fetch_anthropic_search(search: Search, roles: dict[str, dict], alert: bool, since: date | None) -> None:
+    """Add the Anthropic roles that pass one search's filters to roles."""
+    page = get_page(ANTHROPIC_FEED, "application/json", SITES[search.host].pause)
+    try:
+        departments = json.loads(page)["departments"]
+        if not isinstance(departments, list):
+            raise TypeError("the departments are not a list")
+        rows = []
+        for department in departments:
+            if not isinstance(department["jobs"], list):
+                raise TypeError("a department's results are not a list")
+            team = str(department.get("name") or "").strip()
+            rows += [("" if team == "No Department" else team, row) for row in department["jobs"]]
+    except (ValueError, KeyError, TypeError) as error:
+        raise CheckError(
+            f"Anthropic's results data has an unexpected shape ({type(error).__name__}: {error})"
+        ) from error
+    if not rows:
+        raise CheckError("Anthropic's job feed lists no roles at all")
+    for team, row in rows:
+        try:
+            position_id, title = str(row["id"] or "").strip(), " ".join(str(row["title"] or "").split())
+            url = str(row["absolute_url"] or "").strip()
+            if not position_id or not title or not url.startswith("https://"):
+                raise KeyError("empty ID, title or link")
+            stamp = str(row["first_published"] or "")
+            posted = ""
+            if stamp:  # only the day is read: Python 3.9 cannot parse every ISO timestamp
+                if not re.match(r"\d{4}-\d{2}-\d{2}", stamp):
+                    raise ValueError(f"unexpected posting date {stamp!r}")
+                posted = datetime.strptime(stamp[:10], "%Y-%m-%d").strftime(POSTED_FORMAT)
+            places = anthropic_locations(str((row["location"] or {}).get("name") or ""))
+        except (KeyError, TypeError, ValueError, AttributeError) as error:
+            raise CheckError(
+                f"an Anthropic result is not in the expected format ({type(error).__name__}: {error})"
+            ) from error
+        if not search.keeps(title):
+            continue
+        countries = {anthropic_country(place) for place in places} - {""}
+        # A role that names no country, such as a bare "Remote-Friendly", is kept.
+        if search.countries and countries and not countries & set(search.countries):
+            continue
+        key = f"anthropic:{position_id}"  # the prefix keeps these IDs apart from the others'
+        role = roles.get(key)
+        if role is None:
+            role = roles[key] = {
+                "id": key,
+                "company": "Anthropic",
+                "title": title,
+                "team": team,
+                "posted": posted,
+                "locations": places,
+                "url": url,
+                "alert": False,
+            }
+        role["alert"] = role["alert"] or alert
+
+
 FETCHERS = {
     "jobs.apple.com": fetch_apple_search,
     "jobs.nvidia.com": fetch_nvidia_search,
     "atoz.amazon": fetch_amazon_search,
     "microsoft.ai": fetch_microsoft_ai_search,
+    "openaifoundation.org": fetch_openai_foundation_search,
+    "www.anthropic.com": fetch_anthropic_search,
 }
 
 
@@ -1109,8 +1352,8 @@ def run(config: Config, dry_run: bool = False) -> int:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Send a Telegram message when a new role appears on Apple's, NVIDIA's, Amazon's "
-        "or Microsoft AI's careers site."
+        description="Send a Telegram message when a new role appears on Apple's, NVIDIA's, Amazon's, "
+        "Microsoft AI's, the OpenAI Foundation's or Anthropic's careers site."
     )
     parser.add_argument("--dry-run", action="store_true", help="check, but send nothing and save nothing")
     args = parser.parse_args(argv)
